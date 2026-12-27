@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <path class="warning" d="M12 2.4L4.4 5.7v6c0 4.8 3.2 9.1 7.6 10.2 4.4-1.1 7.6-5.4 7.6-10.2v-6L12 2.4z" fill="none" stroke="#bebebe" stroke-width="2" stroke-linejoin="round"/>
+  <path class="warning" d="M12 7.8v5" fill="none" stroke="#bebebe" stroke-width="2.1" stroke-linecap="round"/>
+  <circle class="warning" cx="12" cy="15.8" r="1.2" fill="#bebebe"/>
+</svg>

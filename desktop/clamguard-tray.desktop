@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Workstation ClamGuard
+GenericName=Centro de Control Antivirus
+Comment=Monitor de actividad ClamAV, cuarentena, pausa multinivel y lista blanca SHA-256
+Exec=/usr/local/bin/clamguard tray --control-center
+Icon=clamguard-active
+Terminal=false
+Categories=System;Security;GTK;Monitor;
+Keywords=antivirus;clamav;security;quarantine;guard;
+StartupNotify=false

@@ -1,0 +1,10 @@
+[Unit]
+Description=Workstation-ClamGuard — Escaneo Incremental por Marca de Tiempo
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/clamguard scan incremental
+Nice={{CG_NICE_LEVEL}}
+IOSchedulingClass={{CG_IO_SCHED_CLASS}}
+CPUQuota={{CG_CPU_QUOTA}}

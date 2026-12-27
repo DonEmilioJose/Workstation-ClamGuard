@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Workstation ClamGuard Tray
+Comment=Indicador de bandeja del sistema para Workstation-ClamGuard (0% CPU en reposo)
+Exec=/usr/local/bin/clamguard tray
+Icon=clamguard-active
+Terminal=false
+Categories=System;Security;Monitor;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3

@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard-admin-pkexec — Helper Privilegiado Administrativo Polkit
+# Política: org.clamguard.admin (auth_admin_keep) | ADR-007
+# ==============================================================================
+
+set -euo pipefail
+
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 1: Validación estricta de privilegios y PKEXEC_UID numérico
+# ------------------------------------------------------------------------------
+CURRENT_EUID="${EUID:-$(id -u)}"
+SANDBOX_MODE="false"
+if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" ]]; then
+  SANDBOX_MODE="true"
+fi
+
+if [[ "$SANDBOX_MODE" != "true" && "$CURRENT_EUID" -ne 0 ]]; then
+  printf '[❌] clamguard-admin-pkexec: debe ejecutarse vía pkexec.\n' >&2
+  exit 126
+fi
+
+if [[ -n "${PKEXEC_UID:-}" ]]; then
+  if [[ ! "${PKEXEC_UID}" =~ ^[0-9]+$ ]]; then
+    printf '[❌] clamguard-admin-pkexec: PKEXEC_UID inválido.\n' >&2
+    exit 126
+  fi
+else
+  if [[ "$CURRENT_EUID" -ne 0 ]]; then
+    printf '[❌] clamguard-admin-pkexec: PKEXEC_UID ausente.\n' >&2
+    exit 126
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 2: Sanitización estricta de argumentos (sin metacaracteres ni '..')
+# ------------------------------------------------------------------------------
+if [[ $# -lt 1 ]]; then
+  printf '[❌] Uso: clamguard-admin-pkexec <profile-apply|role-apply|pause-set|pause-resume|whitelist-add|whitelist-trust-qid|whitelist-remove|quarantine-purge|quarantine-list-all|signatures-update|fangfrisch-sync|scan-cancel-any|job-pause-any|job-resume-any|job-cancel-any|paths-*|exclusions-*> [ARGS]\n' >&2
+  exit 64
+fi
+
+for _arg in "$@"; do
+  if [[ -z "$_arg" || "$_arg" == *".."* || ! "$_arg" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '[❌] clamguard-admin-pkexec: argumento rechazado por validación de seguridad.\n' >&2
+    exit 64
+  fi
+done
+
+_cg_admin_pkexec_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf '[❌] clamguard-admin-pkexec: no se encontró lib/core.sh.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_admin_pkexec_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/hw_detect.sh
+source "${CG_LIB_DIR}/hw_detect.sh"
+# shellcheck source=lib/profiles.sh
+source "${CG_LIB_DIR}/profiles.sh"
+# shellcheck source=lib/pkg_manager.sh
+source "${CG_LIB_DIR}/pkg_manager.sh"
+# shellcheck source=lib/quarantine.sh
+source "${CG_LIB_DIR}/quarantine.sh"
+# shellcheck source=lib/user_policy.sh
+source "${CG_LIB_DIR}/user_policy.sh"
+# shellcheck source=lib/notify.sh
+source "${CG_LIB_DIR}/notify.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+# shellcheck source=lib/jobs.sh
+source "${CG_LIB_DIR}/jobs.sh"
+# shellcheck source=lib/pause.sh
+source "${CG_LIB_DIR}/pause.sh"
+# shellcheck source=lib/whitelist.sh
+source "${CG_LIB_DIR}/whitelist.sh"
+# shellcheck source=lib/scanner.sh
+source "${CG_LIB_DIR}/scanner.sh"
+# shellcheck source=lib/plugins.sh
+source "${CG_LIB_DIR}/plugins.sh"
+# shellcheck source=lib/paths_exclusions.sh
+source "${CG_LIB_DIR}/paths_exclusions.sh"
+# shellcheck source=lib/updater.sh
+source "${CG_LIB_DIR}/updater.sh"
+
+ACTION="$1"
+shift
+
+case "$ACTION" in
+  profile-apply)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: profile-apply <ligero|realtime|auto>"; exit 64; }
+    cg_profile_apply "$1"
+    ;;
+  role-apply)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: role-apply <dev|office|strict>"; exit 64; }
+    cg_role_apply "$1"
+    ;;
+  pause-set)
+    [[ $# -eq 2 ]] || { cg_log_error "Uso: pause-set <all|realtime|usb|scheduled> <15m|1h|until-reboot|permanent>"; exit 64; }
+    cg_pause_set "$1" "$2"
+    ;;
+  pause-resume)
+    [[ $# -le 1 ]] || { cg_log_error "Uso: pause-resume [all|realtime|usb|scheduled]"; exit 64; }
+    cg_pause_resume "${1:-all}"
+    ;;
+  whitelist-add)
+    [[ $# -ge 1 && $# -le 2 ]] || { cg_log_error "Uso: whitelist-add <B64URL_FILE> [B64URL_LABEL]"; exit 64; }
+    _dec_file=""
+    _dec_lbl=""
+    cg_b64url_decode_to_var _dec_file "$1"
+    if [[ -z "$_dec_file" || "$_dec_file" != /* || "$_dec_file" == *"/../"* || "$_dec_file" == *"/.." || "$_dec_file" == *$'\n'* || "$_dec_file" == *$'\r'* ]]; then
+      cg_log_error "Ruta decodificada inválida o insegura en whitelist-add."
+      exit 64
+    fi
+    if [[ $# -eq 2 ]]; then
+      cg_b64url_decode_to_var _dec_lbl "$2"
+    fi
+    if [[ -n "$_dec_lbl" ]]; then
+      cg_whitelist_add_file "$_dec_file" "$_dec_lbl"
+    else
+      cg_whitelist_add_file "$_dec_file"
+    fi
+    ;;
+  whitelist-trust-qid)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: whitelist-trust-qid <QID>"; exit 64; }
+    cg_quarantine_validate_qid "$1" || { cg_log_error "QID inválido: '$1'"; exit 64; }
+    cg_whitelist_trust_qid "$1"
+    ;;
+  whitelist-remove)
+    [[ $# -eq 1 && "$1" =~ ^[a-f0-9]{64}$ ]] || { cg_log_error "Uso: whitelist-remove <SHA256>"; exit 64; }
+    cg_whitelist_remove "$1"
+    ;;
+  quarantine-purge)
+    [[ $# -le 1 ]] || { cg_log_error "Uso: quarantine-purge [DAYS]"; exit 64; }
+    if [[ $# -eq 1 ]]; then
+      [[ "$1" =~ ^[0-9]+$ ]] || { cg_log_error "Días inválidos en quarantine-purge: '$1'"; exit 64; }
+      cg_quarantine_purge --older-than-days "$1"
+    else
+      cg_quarantine_purge
+    fi
+    ;;
+  quarantine-list-all)
+    [[ $# -eq 0 ]] || exit 64
+    cg_quarantine_list --all-users
+    ;;
+  signatures-update)
+    [[ $# -eq 0 ]] || exit 64
+    cg_signatures_update
+    ;;
+  fangfrisch-sync)
+    [[ $# -eq 0 ]] || exit 64
+    cg_signatures_fangfrisch_sync
+    ;;
+  scan-cancel-any)
+    [[ $# -eq 0 ]] || exit 64
+    cg_activity_cancel --admin
+    ;;
+  job-pause-any)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-pause-any <JOB_ID|all>"; exit 64; }
+    cg_job_pause "$1" --admin
+    ;;
+  job-resume-any)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-resume-any <JOB_ID|all>"; exit 64; }
+    cg_job_resume "$1" --admin
+    ;;
+  job-cancel-any)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-cancel-any <JOB_ID|all>"; exit 64; }
+    cg_job_cancel "$1" --admin
+    ;;
+  paths-rt-preset)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: paths-rt-preset <ingress|full|custom>"; exit 64; }
+    cg_paths_set_rt_preset "$1"
+    ;;
+  paths-rt-add)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: paths-rt-add <B64URL_DIR>"; exit 64; }
+    _dec_dir=""
+    cg_b64url_decode_to_var _dec_dir "$1"
+    cg_paths_rt_add "$_dec_dir"
+    ;;
+  paths-rt-remove)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: paths-rt-remove <B64URL_DIR>"; exit 64; }
+    _dec_dir=""
+    cg_b64url_decode_to_var _dec_dir "$1"
+    cg_paths_rt_remove "$_dec_dir"
+    ;;
+  paths-onaccess-max-mb)
+    [[ $# -eq 1 && "$1" =~ ^[0-9]+$ ]] || { cg_log_error "Uso: paths-onaccess-max-mb <MB>"; exit 64; }
+    cg_paths_set_onaccess_max_mb "$1"
+    ;;
+  paths-sched-add)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: paths-sched-add <B64URL_DIR>"; exit 64; }
+    _dec_dir=""
+    cg_b64url_decode_to_var _dec_dir "$1"
+    cg_paths_sched_add "$_dec_dir"
+    ;;
+  paths-sched-remove)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: paths-sched-remove <B64URL_DIR>"; exit 64; }
+    _dec_dir=""
+    cg_b64url_decode_to_var _dec_dir "$1"
+    cg_paths_sched_remove "$_dec_dir"
+    ;;
+  paths-sync)
+    [[ $# -eq 0 ]] || exit 64
+    cg_realtime_sync_clamd_config
+    ;;
+  self-update)
+    [[ $# -eq 0 ]] || exit 64
+    cg_update_apply
+    ;;
+  exclusions-add)
+    [[ $# -ge 2 && $# -le 3 ]] || { cg_log_error "Uso: exclusions-add <SCOPE> <B64URL_PATTERN> [B64URL_LABEL]"; exit 64; }
+    _dec_pat=""
+    _dec_lbl="Personalizada"
+    cg_b64url_decode_to_var _dec_pat "$2"
+    if [[ $# -eq 3 ]]; then
+      cg_b64url_decode_to_var _dec_lbl "$3"
+    fi
+    cg_exclusions_add --scope "$1" --label "$_dec_lbl" "$_dec_pat"
+    ;;
+  exclusions-remove)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: exclusions-remove <RULE_ID>"; exit 64; }
+    cg_exclusions_validate_rule_id "$1" || { cg_log_error "RULE_ID inválido: '$1'"; exit 64; }
+    cg_exclusions_remove "$1"
+    ;;
+  exclusions-toggle)
+    [[ $# -eq 2 ]] || { cg_log_error "Uso: exclusions-toggle <RULE_ID> <true|false>"; exit 64; }
+    cg_exclusions_validate_rule_id "$1" || { cg_log_error "RULE_ID inválido: '$1'"; exit 64; }
+    cg_exclusions_toggle "$1" "$2"
+    ;;
+  *)
+    cg_log_error "Acción administrativa Polkit no permitida: '${ACTION}'"
+    exit 64
+    ;;
+esac

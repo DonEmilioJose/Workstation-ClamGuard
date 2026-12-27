@@ -1,0 +1,10 @@
+/var/log/clamav/incremental-*.log /var/log/clamav/full-*.log /var/log/clamav/path-*.log /var/log/clamav/usb-*.log /var/log/clamav/plugins.log {
+    daily
+    rotate 30
+    maxage 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root adm
+}

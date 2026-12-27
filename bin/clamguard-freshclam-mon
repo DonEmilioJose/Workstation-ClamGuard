@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard-freshclam-mon — Wrapper Monitor para clamav-freshclam.service
+# ADR-009: Publica telemetría en vivo (updating / freshclam-auto) con 0% CPU idle
+# ==============================================================================
+set -euo pipefail
+
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+_cg_fcmon_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf '[❌] clamguard-freshclam-mon: no se encontró lib/core.sh.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_fcmon_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+# shellcheck source=lib/jobs.sh
+source "${CG_LIB_DIR}/jobs.sh"
+
+cg_init_paths
+ACTIVE_FC_JOB=""
+
+_cg_fcmon_handle_line() {
+  local line="${1:-}"
+  line="${line%$'\r'}"
+  [[ -n "$line" ]] || return 0
+
+  case "$line" in
+    *"ClamAV update process started"*|*"Downloading "*|*"Retrieving "*)
+      if [[ -z "$ACTIVE_FC_JOB" ]]; then
+        cg_job_create "updating" "signatures" "0" "0" "freshclam-auto" "" "$$" "Actualizando firmas (auto)…"
+        ACTIVE_FC_JOB="$CG_CURRENT_JOB_ID"
+      elif [[ "$line" == *"Downloading "* || "$line" == *"Retrieving "* ]]; then
+        cg_job_update "$ACTIVE_FC_JOB" --phase "Descargando firmas…"
+      fi
+      ;;
+    *"Testing database"*)
+      if [[ -n "$ACTIVE_FC_JOB" ]]; then
+        cg_job_update "$ACTIVE_FC_JOB" --phase "Verificando firmas…"
+      fi
+      ;;
+    *"Update process terminated"*|*"Database updated"*|*"bytecode."*"up-to-date"*|*"bytecode."*"up to date"*|*"bytecode."*"updated"*)
+      if [[ -n "$ACTIVE_FC_JOB" ]]; then
+        cg_job_finish "$ACTIVE_FC_JOB" "0" "0" "updated"
+        ACTIVE_FC_JOB=""
+      fi
+      ;;
+    *"Database update process failed"*|*"ERROR:"*)
+      if [[ -n "$ACTIVE_FC_JOB" ]]; then
+        cg_job_finish "$ACTIVE_FC_JOB" "0" "0" "error"
+        ACTIVE_FC_JOB=""
+      fi
+      ;;
+  esac
+}
+
+if [[ "${1:-}" == "--process-stream" ]]; then
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _cg_fcmon_handle_line "$_line"
+  done
+  exit 0
+fi
+
+FRESHCLAM_BIN="$(command -v freshclam || printf '/usr/bin/freshclam')"
+if [[ ! -x "$FRESHCLAM_BIN" ]]; then
+  printf '[❌] clamguard-freshclam-mon: binario freshclam no encontrado.\n' >&2
+  exit 1
+fi
+
+FIFO_PATH="$(mktemp -u "${CG_RUN_DIR:-/tmp}/.fcmon.XXXXXX")"
+mkdir -p "$(dirname "$FIFO_PATH")" 2>/dev/null || true
+mkfifo "$FIFO_PATH"
+FC_PID=""
+
+_cleanup() {
+  if [[ -n "$ACTIVE_FC_JOB" ]]; then
+    cg_job_finish "$ACTIVE_FC_JOB" "0" "0" "cancelled" || true
+  fi
+  if [[ -n "$FC_PID" ]] && kill -0 "$FC_PID" 2>/dev/null; then
+    kill -TERM "$FC_PID" 2>/dev/null || true
+    wait "$FC_PID" 2>/dev/null || true
+  fi
+  rm -f "$FIFO_PATH"
+}
+trap _cleanup EXIT INT TERM
+
+if command -v stdbuf >/dev/null 2>&1; then
+  stdbuf -oL "$FRESHCLAM_BIN" -d --foreground=true --stdout > "$FIFO_PATH" 2>&1 &
+else
+  "$FRESHCLAM_BIN" -d --foreground=true --stdout > "$FIFO_PATH" 2>&1 &
+fi
+FC_PID=$!
+
+while IFS= read -r _line || [[ -n "$_line" ]]; do
+  printf '%s\n' "$_line"
+  _cg_fcmon_handle_line "$_line"
+done < "$FIFO_PATH"
+
+wait "$FC_PID" 2>/dev/null || true

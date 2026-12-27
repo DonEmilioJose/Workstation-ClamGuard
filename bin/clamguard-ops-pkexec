@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard-ops-pkexec — Helper Privilegiado Operativo Polkit (Nivel 1)
+# Política: org.clamguard.ops (<allow_active>yes</allow_active>) | ADR-010
+# Exclusivamente operaciones defensivas/constructivas y control de tareas propias.
+# ==============================================================================
+set -euo pipefail
+
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 1: Validación estricta de privilegios y PKEXEC_UID numérico
+# ------------------------------------------------------------------------------
+CURRENT_EUID="${EUID:-$(id -u)}"
+SANDBOX_MODE="false"
+if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" ]]; then
+  SANDBOX_MODE="true"
+fi
+
+if [[ "$SANDBOX_MODE" != "true" && "$CURRENT_EUID" -ne 0 ]]; then
+  printf '[❌] clamguard-ops-pkexec: debe ejecutarse vía pkexec.\n' >&2
+  exit 126
+fi
+
+CALLER_UID=""
+if [[ -n "${PKEXEC_UID:-}" ]]; then
+  if [[ ! "${PKEXEC_UID}" =~ ^[0-9]+$ ]]; then
+    printf '[❌] clamguard-ops-pkexec: PKEXEC_UID inválido.\n' >&2
+    exit 126
+  fi
+  CALLER_UID="$PKEXEC_UID"
+else
+  if [[ "$CURRENT_EUID" -ne 0 ]]; then
+    printf '[❌] clamguard-ops-pkexec: PKEXEC_UID ausente.\n' >&2
+    exit 126
+  fi
+  CALLER_UID="0"
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 2: Sanitización estricta de argumentos (sin metacaracteres ni '..')
+# ------------------------------------------------------------------------------
+if [[ $# -lt 1 ]]; then
+  printf '[❌] Uso: clamguard-ops-pkexec <signatures-update|fangfrisch-sync|self-test|pause-resume|quarantine-list|quarantine-verify|quarantine-restore|quarantine-delete|quarantine-isolate-verified|scan-incremental|scan-full|scan-path|scan-usb|scan-device|scan-system|job-pause|job-resume|job-cancel> [ARGS]\n' >&2
+  exit 64
+fi
+
+for _arg in "$@"; do
+  if [[ -z "$_arg" || "$_arg" == *".."* || ! "$_arg" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '[❌] clamguard-ops-pkexec: argumento rechazado por validación de seguridad.\n' >&2
+    exit 64
+  fi
+done
+
+_cg_ops_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf '[❌] clamguard-ops-pkexec: no se encontró lib/core.sh.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_ops_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/hw_detect.sh
+source "${CG_LIB_DIR}/hw_detect.sh"
+# shellcheck source=lib/profiles.sh
+source "${CG_LIB_DIR}/profiles.sh"
+# shellcheck source=lib/pkg_manager.sh
+source "${CG_LIB_DIR}/pkg_manager.sh"
+# shellcheck source=lib/quarantine.sh
+source "${CG_LIB_DIR}/quarantine.sh"
+# shellcheck source=lib/user_policy.sh
+source "${CG_LIB_DIR}/user_policy.sh"
+# shellcheck source=lib/notify.sh
+source "${CG_LIB_DIR}/notify.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+# shellcheck source=lib/jobs.sh
+source "${CG_LIB_DIR}/jobs.sh"
+# shellcheck source=lib/pause.sh
+source "${CG_LIB_DIR}/pause.sh"
+# shellcheck source=lib/whitelist.sh
+source "${CG_LIB_DIR}/whitelist.sh"
+# shellcheck source=lib/paths_exclusions.sh
+source "${CG_LIB_DIR}/paths_exclusions.sh"
+# shellcheck source=lib/scanner.sh
+source "${CG_LIB_DIR}/scanner.sh"
+# shellcheck source=lib/usb_guard.sh
+source "${CG_LIB_DIR}/usb_guard.sh"
+# shellcheck source=lib/plugins.sh
+source "${CG_LIB_DIR}/plugins.sh"
+
+_cg_ops_decode_safe_path() {
+  local b64u="$1"
+  local target_var="$2"
+  local _ops_dec=""
+  cg_b64url_decode_to_var _ops_dec "$b64u"
+  if [[ -z "$_ops_dec" || "$_ops_dec" != /* || "$_ops_dec" == *"/../"* || "$_ops_dec" == *"/.." || "$_ops_dec" == *$'\n'* || "$_ops_dec" == *$'\r'* ]]; then
+    cg_log_error "Ruta decodificada inválida o insegura."
+    return 64
+  fi
+  printf -v "$target_var" '%s' "$_ops_dec"
+}
+
+ACTION="$1"
+shift
+
+case "$ACTION" in
+  signatures-update)
+    [[ $# -eq 0 ]] || exit 64
+    cg_signatures_update
+    ;;
+
+  fangfrisch-sync)
+    [[ $# -eq 0 ]] || exit 64
+    cg_signatures_fangfrisch_sync
+    ;;
+
+  self-test)
+    [[ $# -eq 0 ]] || exit 64
+    cg_self_test
+    ;;
+
+  pause-resume)
+    [[ $# -le 1 ]] || { cg_log_error "Uso: pause-resume [all|realtime|usb|scheduled]"; exit 64; }
+    cg_pause_resume "${1:-all}"
+    ;;
+
+  quarantine-list)
+    [[ $# -eq 0 ]] || exit 64
+    if [[ "$CALLER_UID" == "0" ]]; then
+      cg_quarantine_list --all-users
+    else
+      cg_quarantine_list --uid "$CALLER_UID"
+    fi
+    ;;
+
+  quarantine-verify)
+    [[ $# -le 1 ]] || { cg_log_error "Uso: quarantine-verify [QID]"; exit 64; }
+    if [[ $# -eq 1 ]]; then
+      cg_quarantine_validate_qid "$1" || { cg_log_error "QID inválido: '$1'"; exit 64; }
+      cg_quarantine_verify "$1" --caller-uid "$CALLER_UID"
+    else
+      cg_quarantine_verify --caller-uid "$CALLER_UID"
+    fi
+    ;;
+
+  quarantine-restore)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: quarantine-restore <QID>"; exit 64; }
+    cg_quarantine_validate_qid "$1" || { cg_log_error "QID inválido: '$1'"; exit 64; }
+    cg_quarantine_restore "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  quarantine-delete)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: quarantine-delete <QID>"; exit 64; }
+    cg_quarantine_validate_qid "$1" || { cg_log_error "QID inválido: '$1'"; exit 64; }
+    cg_quarantine_delete "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  quarantine-isolate-verified)
+    [[ $# -ge 1 && $# -le 2 ]] || { cg_log_error "Uso: quarantine-isolate-verified <B64URL_PATH> [B64URL_THREAT]"; exit 64; }
+    DEC_PATH=""
+    _cg_ops_decode_safe_path "$1" DEC_PATH || exit 64
+    if [[ -L "$DEC_PATH" || ! -f "$DEC_PATH" ]]; then
+      cg_log_error "Objetivo no válido para aislamiento verificado."
+      exit 1
+    fi
+    # Zero-Trust: verificar independientemente con ClamAV que el archivo está infectado (rc=1)
+    # para que ningún script de usuario pueda abusar de Nivel 1 para borrar archivos limpios.
+    VER_OUT=""
+    VER_RC=0
+    if command -v clamdscan >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]]; then
+      VER_OUT="$(clamdscan --fdpass --no-summary -- "$DEC_PATH" 2>&1)" || VER_RC=$?
+    elif command -v clamscan >/dev/null 2>&1; then
+      VER_OUT="$(clamscan --no-summary -- "$DEC_PATH" 2>&1)" || VER_RC=$?
+    else
+      cg_log_error "Motor ClamAV no disponible para verificación."
+      exit 2
+    fi
+    if (( VER_RC != 1 )); then
+      cg_log_error "Aislamiento rechazado: ClamAV no confirmó amenaza en '${DEC_PATH}' (rc=${VER_RC})."
+      exit 126
+    fi
+    if cg_whitelist_is_trusted_file "$DEC_PATH"; then
+      cg_log_info "Archivo en lista blanca SHA-256; se omite aislamiento."
+      exit 0
+    fi
+    THREAT_NAME="Detected-Malware"
+    if [[ $# -eq 2 ]]; then
+      cg_b64url_decode_to_var THREAT_NAME "$2"
+    elif [[ "$VER_OUT" == *" FOUND"* ]]; then
+      _wf="${VER_OUT% FOUND*}"
+      THREAT_NAME="${_wf##*: }"
+    fi
+    cg_quarantine_isolate --print-qid "$DEC_PATH" "${THREAT_NAME:-Detected-Malware}" "manual"
+    ;;
+
+  scan-incremental)
+    declare -a _si_flags=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force-battery) _si_flags+=("$1") ;;
+        *) cg_log_error "Opción no permitida en scan-incremental: $1"; exit 64 ;;
+      esac
+      shift
+    done
+    cg_scan_incremental "${_si_flags[@]}"
+    ;;
+
+  scan-full)
+    declare -a _sf_flags=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --force-battery) _sf_flags+=("$1") ;;
+        *) cg_log_error "Opción no permitida en scan-full: $1"; exit 64 ;;
+      esac
+      shift
+    done
+    cg_scan_full "${_sf_flags[@]}"
+    ;;
+
+  scan-path)
+    declare -a _sp_flags=("--caller-uid" "$CALLER_UID")
+    declare -a _sp_targets=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-excludes|--light-parallel|--alert-only)
+          _sp_flags+=("$1")
+          ;;
+        *)
+          _dec=""
+          _cg_ops_decode_safe_path "$1" _dec || exit 64
+          _sp_targets+=("$_dec")
+          ;;
+      esac
+      shift
+    done
+    (( ${#_sp_targets[@]} > 0 )) || { cg_log_error "Uso: scan-path [FLAGS] <B64URL_PATH...>"; exit 64; }
+    cg_scan_path "${_sp_flags[@]}" "${_sp_targets[@]}"
+    ;;
+
+  scan-usb)
+    declare -a _su_flags=("--caller-uid" "$CALLER_UID")
+    _su_target=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-excludes|--light-parallel)
+          _su_flags+=("$1")
+          ;;
+        *)
+          _cg_ops_decode_safe_path "$1" _su_target || exit 64
+          ;;
+      esac
+      shift
+    done
+    [[ -n "$_su_target" ]] || { cg_log_error "Uso: scan-usb [FLAGS] <B64URL_TARGET>"; exit 64; }
+    cg_usb_scan --scan-type usb "${_su_flags[@]}" "$_su_target"
+    ;;
+
+  scan-device)
+    declare -a _sd_flags=("--caller-uid" "$CALLER_UID")
+    _sd_target=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-excludes|--light-parallel)
+          _sd_flags+=("$1")
+          ;;
+        *)
+          _cg_ops_decode_safe_path "$1" _sd_target || exit 64
+          ;;
+      esac
+      shift
+    done
+    [[ -n "$_sd_target" ]] || { cg_log_error "Uso: scan-device [FLAGS] <B64URL_TARGET>"; exit 64; }
+    cg_scan_device "${_sd_flags[@]}" "$_sd_target"
+    ;;
+
+  scan-system)
+    declare -a _ss_flags=("--caller-uid" "$CALLER_UID")
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-excludes|--light-parallel)
+          _ss_flags+=("$1")
+          ;;
+        *)
+          cg_log_error "Opción no permitida en scan-system: $1"
+          exit 64
+          ;;
+      esac
+      shift
+    done
+    cg_scan_system "${_ss_flags[@]}"
+    ;;
+
+  job-pause)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-pause <JOB_ID>"; exit 64; }
+    cg_job_validate_id "$1" || { cg_log_error "JOB_ID inválido: '$1'"; exit 64; }
+    cg_job_pause "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  job-resume)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-resume <JOB_ID>"; exit 64; }
+    cg_job_validate_id "$1" || { cg_log_error "JOB_ID inválido: '$1'"; exit 64; }
+    cg_job_resume "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  job-cancel)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: job-cancel <JOB_ID>"; exit 64; }
+    cg_job_validate_id "$1" || { cg_log_error "JOB_ID inválido: '$1'"; exit 64; }
+    cg_job_cancel "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  *)
+    cg_log_error "Acción operativa Polkit no permitida: '${ACTION}'"
+    exit 64
+    ;;
+esac

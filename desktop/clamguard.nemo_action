@@ -1,0 +1,12 @@
+[Nemo Action]
+Active=true
+Name=Scan with Workstation-ClamGuard
+Name[es]=Escanear con Workstation-ClamGuard
+Comment=Scan selected files or folders for malware with Workstation-ClamGuard
+Comment[es]=Analizar archivos o carpetas seleccionados con Workstation-ClamGuard
+Exec=/usr/local/bin/clamguard scan path %F
+Icon-Name=security-high
+Selection=notnone
+Extensions=any;
+EscapeSpaces=false
+Quote=double

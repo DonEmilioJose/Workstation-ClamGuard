@@ -1,0 +1,13 @@
+# ==============================================================================
+# Workstation-ClamGuard — Reglas udev Hotplug USB y Volúmenes LUKS
+# ADR-005: Cubre particiones USB, discos USB sin tabla de particiones y LUKS
+# ==============================================================================
+
+# 1. Particiones en dispositivos de almacenamiento USB
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{DEVTYPE}=="partition", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="clamguard-usb@%k.service"
+
+# 2. Discos USB sin tabla de particiones (filesystem directo en el disco)
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{DEVTYPE}=="disk", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="clamguard-usb@%k.service"
+
+# 3. Volúmenes cifrados dm-crypt / LUKS desbloqueados
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DM_UUID}=="CRYPT-LUKS*", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="clamguard-usb@%k.service"

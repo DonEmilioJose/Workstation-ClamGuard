@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard-onaccess — Wrapper On-Access (clamonacc) hacia Bóveda TSV v1
+# ADR-008: Reemplaza --move=/root/quarantine por cuarentena transaccional TSV v1,
+#          respetando whitelist SHA-256 (.fp), history.tsv, plugins.d y D-Bus.
+# ==============================================================================
+set -euo pipefail
+
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+_cg_onaccess_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf '[❌] clamguard-onaccess: no se encontró lib/core.sh.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_onaccess_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/quarantine.sh
+source "${CG_LIB_DIR}/quarantine.sh"
+# shellcheck source=lib/whitelist.sh
+source "${CG_LIB_DIR}/whitelist.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+# shellcheck source=lib/pause.sh
+source "${CG_LIB_DIR}/pause.sh"
+# shellcheck source=lib/notify.sh
+source "${CG_LIB_DIR}/notify.sh"
+# shellcheck source=lib/plugins.sh
+source "${CG_LIB_DIR}/plugins.sh"
+# shellcheck source=lib/paths_exclusions.sh
+source "${CG_LIB_DIR}/paths_exclusions.sh"
+
+cg_init_paths
+cg_load_config
+mkdir -p "$CG_LOG_DIR" 2>/dev/null || true
+ONACCESS_LOG="${CG_LOG_DIR}/clamonacc.log"
+
+_cg_onaccess_handle_line() {
+  local line="${1:-}"
+  line="${line%$'\r'}"
+  [[ "$line" == *" FOUND" ]] || return 0
+
+  # Parseo seguro desde la derecha para soportar rutas con espacios o ':'
+  local without_found threat infected_path
+  without_found="${line% FOUND}"
+  threat="${without_found##*: }"
+  infected_path="${without_found%: "${threat}"}"
+
+  [[ -n "$infected_path" && -n "$threat" ]] || return 0
+
+  if cg_pause_is_active "realtime"; then
+    printf '%s [REALTIME-PAUSED-SKIP] THREAT=%s PATH=%s\n' \
+      "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+    return 0
+  fi
+
+  if [[ -f "$infected_path" ]] && cg_whitelist_is_trusted_file "$infected_path"; then
+    printf '%s [WHITELIST-SKIP] THREAT=%s PATH=%s\n' \
+      "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+    return 0
+  fi
+
+  local qid=""
+  if [[ -f "$infected_path" && ! -L "$infected_path" ]]; then
+    if qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "realtime")"; then
+      printf '%s [REALTIME-QUARANTINED] QID=%s THREAT=%s PATH=%s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+      local pub_scope
+      pub_scope="$(cg_activity_sanitize_scope "path" "$infected_path")"
+      cg_activity_record_history "realtime" "$pub_scope" "1" "1" "threats_isolated" "0"
+      if declare -F cg_plugins_emit >/dev/null 2>&1; then
+        cg_plugins_emit "on_threat_detected" \
+          "SCAN_TYPE=realtime" \
+          "TARGET_PATH=${infected_path}" \
+          "THREAT_NAME=${threat}" \
+          "QUARANTINE_ID=${qid}" \
+          "EXIT_CODE=1"
+      fi
+      cg_notify_send "critical" "threat" \
+        "Workstation-ClamGuard (Tiempo Real): Amenaza bloqueada" \
+        "Bloqueado y aislado en bóveda: ${threat} (QID=${qid})"
+    else
+      printf '%s [REALTIME-ISOLATE-ERROR] THREAT=%s PATH=%s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+    fi
+  fi
+}
+
+if [[ "${1:-}" == "--process-stream" ]]; then
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _cg_onaccess_handle_line "$_line"
+  done
+  exit 0
+fi
+
+# Modo demonio en vivo (invocado por systemd clamav-clamonacc.service.d/clamguard.conf)
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  _waited=0
+  while [[ ! -S /run/clamav/clamd.ctl && $_waited -lt 30 ]]; do
+    sleep 1
+    _waited=$((_waited + 1))
+  done
+fi
+
+CLAMONACC_BIN="$(command -v clamonacc || printf '/usr/sbin/clamonacc')"
+if [[ ! -x "$CLAMONACC_BIN" ]]; then
+  printf '[❌] clamguard-onaccess: binario clamonacc no encontrado.\n' >&2
+  exit 1
+fi
+
+FIFO_PATH="$(mktemp -u "${CG_RUN_DIR:-/tmp}/.onaccess.XXXXXX")"
+mkdir -p "$(dirname "$FIFO_PATH")" 2>/dev/null || true
+mkfifo "$FIFO_PATH"
+CLAMONACC_PID=""
+
+_cleanup() {
+  if [[ -n "$CLAMONACC_PID" ]] && kill -0 "$CLAMONACC_PID" 2>/dev/null; then
+    kill -TERM "$CLAMONACC_PID" 2>/dev/null || true
+    wait "$CLAMONACC_PID" 2>/dev/null || true
+  fi
+  rm -f "$FIFO_PATH"
+}
+trap _cleanup EXIT INT TERM
+
+"$CLAMONACC_BIN" -F --fdpass > "$FIFO_PATH" 2>&1 &
+CLAMONACC_PID=$!
+
+while IFS= read -r _line || [[ -n "$_line" ]]; do
+  printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$_line" >> "$ONACCESS_LOG"
+  _cg_onaccess_handle_line "$_line"
+done < "$FIFO_PATH"
+
+wait "$CLAMONACC_PID" 2>/dev/null || true

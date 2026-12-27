@@ -1,0 +1,689 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# lib/quarantine.sh — Motor Transaccional de Cuarentena TSV v1 (12 columnas)
+# ADR-004, ADR-005, ADR-006 | Contrato: .dev_cache/tool_registry.md (Sección 4)
+# ==============================================================================
+
+[[ -n "${_CG_QUARANTINE_LOADED:-}" ]] && return 0
+readonly _CG_QUARANTINE_LOADED=1
+
+if [[ -z "${_CG_CORE_LOADED:-}" ]]; then
+  # shellcheck source=lib/core.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/core.sh"
+fi
+
+readonly CG_MANIFEST_HEADER=$'QID\tTIMESTAMP_ISO\tOWNER_UID\tOWNER_USER\tORIGIN_TYPE\tTHREAT_NAME\tSHA256\tSIZE_BYTES\tORIG_MODE\tORIG_PATH_B64\tSTORED_FILENAME\tSTATUS'
+
+# ------------------------------------------------------------------------------
+# Helpers de validación, Base64 exacto y generación de QID
+# ------------------------------------------------------------------------------
+cg_quarantine_validate_qid() {
+  local qid="${1:-}"
+  [[ "$qid" =~ ^Q-[0-9]{14}-[a-f0-9]{6,12}$ ]]
+}
+
+cg_b64_encode() {
+  printf '%s' "${1:-}" | base64 -w0
+}
+
+cg_b64_decode_to_var() {
+  local out_var="${1:-}"
+  local b64_str="${2:-}"
+  local decoded=""
+  IFS= read -r -d '' decoded < <(printf '%s' "$b64_str" | base64 -d 2>/dev/null; printf '\0') || true
+  printf -v "$out_var" '%s' "$decoded"
+}
+
+cg_quarantine_generate_qid() {
+  local ts hex
+  ts="$(date -u '+%Y%m%d%H%M%S')"
+  hex="$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  if [[ ! "$hex" =~ ^[a-f0-9]{6}$ ]]; then
+    hex="$(printf '%06x' "$(( (RANDOM << 8) ^ RANDOM ^ $$ ))")"
+    hex="${hex:0:6}"
+  fi
+  printf 'Q-%s-%s\n' "$ts" "$hex"
+}
+
+cg_quarantine_sanitize_field() {
+  local val="${1:-}"
+  val="$(printf '%s' "$val" | tr '\t\r\n' '   ')"
+  printf '%s' "$val"
+}
+
+cg_quarantine_init() {
+  cg_init_paths
+  mkdir -p "$CG_QUARANTINE_DIR" "${CG_QUARANTINE_DIR}/blobs" "$CG_LOCK_DIR"
+  chmod 0700 "$CG_QUARANTINE_DIR" "${CG_QUARANTINE_DIR}/blobs"
+
+  if [[ ! -f "$CG_MANIFEST_PATH" ]]; then
+    printf '%s\n' "$CG_MANIFEST_HEADER" > "$CG_MANIFEST_PATH"
+    chmod 0600 "$CG_MANIFEST_PATH"
+  fi
+}
+
+_cg_manifest_update_status_unlocked() {
+  local target_qid="$1"
+  local new_status="$2"
+  local tmp_file
+  tmp_file="$(mktemp "${CG_QUARANTINE_DIR}/.manifest.XXXXXX")"
+
+  awk -F'\t' -v OFS='\t' -v qid="$target_qid" -v st="$new_status" '
+    NR == 1 { print; next }
+    $1 == qid { $12 = st }
+    { print }
+  ' "$CG_MANIFEST_PATH" > "$tmp_file"
+
+  chmod 0600 "$tmp_file"
+  mv -f "$tmp_file" "$CG_MANIFEST_PATH"
+}
+
+# ------------------------------------------------------------------------------
+# 1. Aislamiento transaccional (isolate)
+# Uso: cg_quarantine_isolate [--print-qid] <filepath> [threat_name] [origin_type]
+# ------------------------------------------------------------------------------
+cg_quarantine_isolate() {
+  local print_qid_only="false"
+  if [[ "${1:-}" == "--print-qid" ]]; then
+    print_qid_only="true"
+    shift
+  fi
+
+  local filepath="${1:-}"
+  local threat_name="${2:-Manual-Quarantine}"
+  local origin_type="${3:-manual}"
+
+  cg_require_root "quarantine isolate" || return 1
+
+  if [[ -z "$filepath" ]]; then
+    cg_log_error "cg_quarantine_isolate: ruta de archivo requerida."
+    return 1
+  fi
+
+  # Rechazar enlaces simbólicos y no-archivos regulares (mitigación symlink attack)
+  if [[ -L "$filepath" ]]; then
+    cg_log_error "cg_quarantine_isolate: rechazado enlace simbólico '${filepath}'."
+    return 1
+  fi
+  if [[ ! -f "$filepath" ]]; then
+    cg_log_error "cg_quarantine_isolate: archivo regular no encontrado '${filepath}'."
+    return 1
+  fi
+
+  case "$origin_type" in
+    local|usb|manual|realtime) ;;
+    *)
+      cg_log_error "cg_quarantine_isolate: origin_type inválido '${origin_type}' (esperado: local|usb|manual|realtime)."
+      return 1
+      ;;
+  esac
+
+  local abs_dir abs_path
+  abs_dir="$(cd "$(dirname -- "$filepath")" && pwd -P)"
+  abs_path="${abs_dir}/$(basename -- "$filepath")"
+
+  local owner_uid owner_user size_bytes orig_mode sha256 orig_path_b64 ts_iso qid stored_filename
+  owner_uid="$(stat -c '%u' -- "$abs_path")"
+  owner_user="$(stat -c '%U' -- "$abs_path")"
+  size_bytes="$(stat -c '%s' -- "$abs_path")"
+  orig_mode="$(stat -c '%a' -- "$abs_path")"
+
+  # Overrides controlados exclusivamente en modo sandbox aislado para pruebas multi-usuario/antigüedad
+  if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" ]]; then
+    if [[ -n "${CG_SANDBOX_FORCE_OWNER_UID:-}" && "${CG_SANDBOX_FORCE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+      owner_uid="$CG_SANDBOX_FORCE_OWNER_UID"
+    fi
+    if [[ -n "${CG_SANDBOX_FORCE_OWNER_USER:-}" ]]; then
+      owner_user="$CG_SANDBOX_FORCE_OWNER_USER"
+    fi
+    if [[ -n "${CG_QUARANTINE_NOW_ISO:-}" ]]; then
+      ts_iso="$CG_QUARANTINE_NOW_ISO"
+    fi
+  fi
+
+  if [[ -z "$owner_user" || "$owner_user" == "UNKNOWN" ]]; then
+    owner_user="$(id -nu "$owner_uid" 2>/dev/null || printf 'uid_%s' "$owner_uid")"
+  fi
+  owner_user="$(cg_quarantine_sanitize_field "$owner_user")"
+  threat_name="$(cg_quarantine_sanitize_field "$threat_name")"
+  [[ -n "$threat_name" ]] || threat_name="Manual-Quarantine"
+  ts_iso="${ts_iso:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}"
+
+  sha256="$(sha256sum -- "$abs_path" | awk '{print $1}')"
+  orig_path_b64="$(cg_b64_encode "$abs_path")"
+
+  cg_quarantine_init
+  local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
+  local qid_tmp
+  qid_tmp="$(mktemp "${CG_QUARANTINE_DIR}/.qid.XXXXXX")"
+
+  local rc=0
+  (
+    flock -x -w 10 9 || exit 1
+
+    local local_qid blob_path verify_sha
+    local_qid="$(cg_quarantine_generate_qid)"
+    stored_filename="${local_qid}.quar"
+    blob_path="${CG_QUARANTINE_DIR}/blobs/${stored_filename}"
+
+    # Evitar colisión extrema de QID en concurrencia
+    while [[ -e "$blob_path" ]]; do
+      local_qid="$(cg_quarantine_generate_qid)"
+      stored_filename="${local_qid}.quar"
+      blob_path="${CG_QUARANTINE_DIR}/blobs/${stored_filename}"
+    done
+
+    mv -- "$abs_path" "$blob_path"
+    verify_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
+    if [[ "$verify_sha" != "$sha256" ]]; then
+      cg_log_error "Error de integridad SHA-256 al aislar '${abs_path}'."
+      exit 1
+    fi
+
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      chown 0:0 -- "$blob_path" 2>/dev/null || true
+    fi
+    chmod 0000 -- "$blob_path"
+
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$local_qid" "$ts_iso" "$owner_uid" "$owner_user" "$origin_type" \
+      "$threat_name" "$sha256" "$size_bytes" "$orig_mode" "$orig_path_b64" \
+      "$stored_filename" "quarantined" >> "$CG_MANIFEST_PATH"
+    chmod 0600 "$CG_MANIFEST_PATH"
+
+    printf '%s\n' "$local_qid" > "$qid_tmp"
+  ) 9>"$lock_file" || rc=$?
+
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f "$qid_tmp"
+    return "$rc"
+  fi
+
+  qid="$(cat "$qid_tmp")"
+  rm -f "$qid_tmp"
+  CG_LAST_QID="$qid"
+
+  if declare -F cg_plugins_emit >/dev/null 2>&1; then
+    cg_plugins_emit "on_quarantine_change" \
+      "SCAN_TYPE=${origin_type}" \
+      "TARGET_PATH=${abs_path}" \
+      "THREAT_NAME=${threat_name}" \
+      "SHA256=${sha256}" \
+      "QUARANTINE_ID=${qid}" \
+      "OWNER_UID=${owner_uid}" \
+      "OWNER_USER=${owner_user}" \
+      "EXIT_CODE=0"
+  fi
+
+  if [[ "$print_qid_only" == "true" ]]; then
+    printf '%s\n' "$qid"
+  else
+    cg_log_ok "Archivo aislado en cuarentena: QID=${qid} (${threat_name})"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 2. Listado de elementos en cuarentena (list)
+# Uso: cg_quarantine_list [--uid <uid>] [--all-users] [--status <status|all>]
+# ------------------------------------------------------------------------------
+cg_quarantine_list() {
+  local filter_uid=""
+  local filter_status="all"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --uid)
+        shift
+        filter_uid="${1:-}"
+        if [[ ! "$filter_uid" =~ ^[0-9]+$ ]]; then
+          cg_log_error "UID inválido para listado de cuarentena: '${filter_uid}'"
+          return 1
+        fi
+        ;;
+      --all-users)
+        filter_uid=""
+        ;;
+      --status)
+        shift
+        filter_status="${1:-all}"
+        ;;
+      *)
+        cg_log_error "Opción no reconocida en cg_quarantine_list: $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  cg_init_paths
+  if [[ ! -r "$CG_MANIFEST_PATH" ]]; then
+    cg_log_info "Sin elementos registrados en cuarentena (${CG_MANIFEST_PATH})."
+    return 0
+  fi
+
+  printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
+    "QID" "TIMESTAMP_UTC" "OWNER" "ORIGIN" "STATUS" "THREAT" "ORIG_PATH"
+  printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
+    "-------------------------" "--------------------" "------------" "--------" "-----------" "------------------------" "---------"
+
+  local count=0
+  local qid ts uid user origin threat sha size mode path_b64 stored status decoded_path display_path
+  local line_no=0
+
+  while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
+    line_no=$((line_no + 1))
+    [[ "$line_no" -eq 1 ]] && continue
+    [[ -z "$qid" ]] && continue
+
+    if [[ -n "$filter_uid" && "$uid" != "$filter_uid" ]]; then
+      continue
+    fi
+    if [[ "$filter_status" != "all" && "$status" != "$filter_status" ]]; then
+      continue
+    fi
+
+    cg_b64_decode_to_var decoded_path "$path_b64"
+    display_path="$(printf '%s' "$decoded_path" | tr '\r\n\t' '   ')"
+
+    printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
+      "$qid" "$ts" "${uid}:${user}" "$origin" "$status" "${threat:0:24}" "$display_path"
+    count=$((count + 1))
+  done < "$CG_MANIFEST_PATH"
+
+  if [[ "$count" -eq 0 ]]; then
+    cg_log_info "No hay elementos en cuarentena que coincidan con el filtro."
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 3. Verificación de integridad SHA-256 (verify)
+# Uso: cg_quarantine_verify [QID] [--caller-uid <uid>]
+# ------------------------------------------------------------------------------
+cg_quarantine_verify() {
+  local target_qid=""
+  local caller_uid="0"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --caller-uid)
+        shift
+        caller_uid="${1:-0}"
+        ;;
+      *)
+        if [[ -z "$target_qid" ]]; then
+          target_qid="$1"
+        else
+          cg_log_error "Argumento inesperado en verify: $1"
+          return 1
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  cg_require_root "quarantine verify" || return 1
+  cg_init_paths
+
+  if [[ -n "$target_qid" ]] && ! cg_quarantine_validate_qid "$target_qid"; then
+    cg_log_error "Formato de QID inválido: '${target_qid}'"
+    return 2
+  fi
+
+  if [[ ! -r "$CG_MANIFEST_PATH" ]]; then
+    if [[ -n "$target_qid" ]]; then
+      cg_log_error "Manifiesto de cuarentena no encontrado."
+      return 1
+    fi
+    cg_log_info "Sin elementos en cuarentena para verificar."
+    return 0
+  fi
+
+  local checked=0
+  local errors=0
+  local found_target="false"
+  local line_no=0
+  local qid ts uid user origin threat sha size mode path_b64 stored status blob_path actual_sha
+
+  while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
+    line_no=$((line_no + 1))
+    [[ "$line_no" -eq 1 ]] && continue
+    [[ -z "$qid" ]] && continue
+
+    if [[ -n "$target_qid" ]]; then
+      [[ "$qid" == "$target_qid" ]] || continue
+      found_target="true"
+    else
+      [[ "$status" == "quarantined" ]] || continue
+    fi
+
+    if [[ "$caller_uid" != "0" && "$uid" != "$caller_uid" ]]; then
+      if [[ -z "$target_qid" ]]; then
+        continue
+      fi
+      cg_log_error "Acceso denegado para verificar ${qid}."
+      return 126
+    fi
+
+    checked=$((checked + 1))
+    blob_path="${CG_QUARANTINE_DIR}/blobs/${stored}"
+    if [[ ! -f "$blob_path" ]]; then
+      cg_log_error "Blob faltante para ${qid}: ${blob_path}"
+      errors=$((errors + 1))
+      continue
+    fi
+
+    chmod 0400 -- "$blob_path"
+    actual_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
+    chmod 0000 -- "$blob_path"
+
+    if [[ "$actual_sha" == "$sha" ]]; then
+      cg_log_ok "Integridad SHA-256 verificada: ${qid}"
+    else
+      cg_log_error "Corrupción detectada en ${qid}: esperado=${sha}, actual=${actual_sha}"
+      errors=$((errors + 1))
+    fi
+  done < "$CG_MANIFEST_PATH"
+
+  if [[ -n "$target_qid" && "$found_target" != "true" ]]; then
+    cg_log_error "QID no encontrado en el manifiesto: ${target_qid}"
+    return 1
+  fi
+
+  if (( errors > 0 )); then
+    return 1
+  fi
+  if (( checked == 0 )); then
+    cg_log_info "No hay elementos activos en cuarentena para verificar."
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# 4. Restauración segura verificada por SHA-256 (restore)
+# Uso: cg_quarantine_restore <QID> [--caller-uid <uid>]
+# ------------------------------------------------------------------------------
+cg_quarantine_restore() {
+  local target_qid=""
+  local caller_uid="0"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --caller-uid)
+        shift
+        caller_uid="${1:-0}"
+        ;;
+      *)
+        if [[ -z "$target_qid" ]]; then
+          target_qid="$1"
+        else
+          cg_log_error "Argumento inesperado en restore: $1"
+          return 1
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  cg_require_root "quarantine restore" || return 1
+  if ! cg_quarantine_validate_qid "$target_qid"; then
+    cg_log_error "Formato de QID inválido: '${target_qid}'"
+    return 2
+  fi
+
+  cg_init_paths
+  if [[ ! -r "$CG_MANIFEST_PATH" ]]; then
+    cg_log_error "Manifiesto de cuarentena no encontrado."
+    return 1
+  fi
+
+  mkdir -p "$CG_LOCK_DIR"
+  local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
+  local rc=0
+
+  (
+    flock -x -w 10 9 || exit 1
+
+    local row=""
+    row="$(awk -F'\t' -v qid="$target_qid" 'NR > 1 && $1 == qid { print; exit }' "$CG_MANIFEST_PATH")"
+    if [[ -z "$row" ]]; then
+      cg_log_error "QID no encontrado: ${target_qid}"
+      exit 1
+    fi
+
+    local qid ts uid user origin threat sha size mode path_b64 stored status
+    IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status <<< "$row"
+
+    if [[ "$caller_uid" != "0" && "$uid" != "$caller_uid" ]]; then
+      cg_log_error "Acceso denegado: ${target_qid} pertenece al UID ${uid} (invocador: ${caller_uid})."
+      exit 126
+    fi
+
+    if [[ "$status" != "quarantined" ]]; then
+      cg_log_error "No se puede restaurar ${target_qid}: estado actual '${status}'."
+      exit 1
+    fi
+
+    local dest_path=""
+    cg_b64_decode_to_var dest_path "$path_b64"
+    if [[ -z "$dest_path" || "$dest_path" != /* || "$dest_path" == *"/../"* || "$dest_path" == *"/.." ]]; then
+      cg_log_error "Ruta original decodificada insegura para ${target_qid}."
+      exit 1
+    fi
+
+    if [[ -e "$dest_path" || -L "$dest_path" ]]; then
+      cg_log_error "El destino ya existe y no se sobrescribirá por seguridad: ${dest_path}"
+      exit 1
+    fi
+
+    local blob_path="${CG_QUARANTINE_DIR}/blobs/${stored}"
+    if [[ ! -f "$blob_path" ]]; then
+      cg_log_error "Blob de cuarentena faltante: ${blob_path}"
+      exit 1
+    fi
+
+    chmod 0400 -- "$blob_path"
+    local actual_sha
+    actual_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
+    if [[ "$actual_sha" != "$sha" ]]; then
+      chmod 0000 -- "$blob_path"
+      cg_log_error "Integridad SHA-256 fallida al restaurar ${target_qid}; restauración abortada."
+      exit 1
+    fi
+
+    mkdir -p -- "$(dirname -- "$dest_path")"
+    mv -- "$blob_path" "$dest_path"
+
+    # Aplicar permisos originales enmascarando bits SUID/SGID (solo 0777)
+    local safe_mode="0600"
+    if [[ "$mode" =~ ^[0-7]{3,4}$ ]]; then
+      safe_mode="$(printf '%04o' "$(( 8#${mode} & 8#0777 ))")"
+    fi
+    chmod "$safe_mode" -- "$dest_path"
+
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "$uid" =~ ^[0-9]+$ ]]; then
+      local owner_gid
+      owner_gid="$(id -g "$uid" 2>/dev/null || printf '%s' "$uid")"
+      chown "${uid}:${owner_gid}" -- "$dest_path" 2>/dev/null || true
+    fi
+
+    local post_sha
+    post_sha="$(sha256sum -- "$dest_path" | awk '{print $1}')"
+    if [[ "$post_sha" != "$sha" ]]; then
+      cg_log_error "Error de verificación SHA-256 posterior a la restauración en '${dest_path}'."
+      exit 1
+    fi
+
+    _cg_manifest_update_status_unlocked "$target_qid" "restored"
+    cg_log_ok "Elemento ${target_qid} restaurado con integridad SHA-256 verificada en: ${dest_path}"
+  ) 9>"$lock_file" || rc=$?
+
+  if [[ "$rc" -eq 0 ]] && declare -F cg_plugins_emit >/dev/null 2>&1; then
+    cg_plugins_emit "on_quarantine_change" "QUARANTINE_ID=${target_qid}" "OWNER_UID=${caller_uid}" "EXIT_CODE=0"
+  fi
+
+  return "$rc"
+}
+
+# ------------------------------------------------------------------------------
+# 5. Eliminación definitiva de elemento en cuarentena (delete)
+# Uso: cg_quarantine_delete <QID> [--caller-uid <uid>]
+# ------------------------------------------------------------------------------
+cg_quarantine_delete() {
+  local target_qid=""
+  local caller_uid="0"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --caller-uid)
+        shift
+        caller_uid="${1:-0}"
+        ;;
+      *)
+        if [[ -z "$target_qid" ]]; then
+          target_qid="$1"
+        else
+          cg_log_error "Argumento inesperado en delete: $1"
+          return 1
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  cg_require_root "quarantine delete" || return 1
+  if ! cg_quarantine_validate_qid "$target_qid"; then
+    cg_log_error "Formato de QID inválido: '${target_qid}'"
+    return 2
+  fi
+
+  cg_init_paths
+  if [[ ! -r "$CG_MANIFEST_PATH" ]]; then
+    cg_log_error "Manifiesto de cuarentena no encontrado."
+    return 1
+  fi
+
+  mkdir -p "$CG_LOCK_DIR"
+  local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
+  local rc=0
+
+  (
+    flock -x -w 10 9 || exit 1
+
+    local row=""
+    row="$(awk -F'\t' -v qid="$target_qid" 'NR > 1 && $1 == qid { print; exit }' "$CG_MANIFEST_PATH")"
+    if [[ -z "$row" ]]; then
+      cg_log_error "QID no encontrado: ${target_qid}"
+      exit 1
+    fi
+
+    local qid ts uid user origin threat sha size mode path_b64 stored status
+    IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status <<< "$row"
+
+    if [[ "$caller_uid" != "0" && "$uid" != "$caller_uid" ]]; then
+      cg_log_error "Acceso denegado: ${target_qid} pertenece al UID ${uid} (invocador: ${caller_uid})."
+      exit 126
+    fi
+
+    if [[ "$status" != "quarantined" ]]; then
+      cg_log_error "No se puede eliminar ${target_qid}: estado actual '${status}'."
+      exit 1
+    fi
+
+    rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}"
+    _cg_manifest_update_status_unlocked "$target_qid" "deleted"
+    cg_log_ok "Elemento ${target_qid} eliminado definitivamente de la cuarentena."
+  ) 9>"$lock_file" || rc=$?
+
+  if [[ "$rc" -eq 0 ]] && declare -F cg_plugins_emit >/dev/null 2>&1; then
+    cg_plugins_emit "on_quarantine_change" "QUARANTINE_ID=${target_qid}" "OWNER_UID=${caller_uid}" "EXIT_CODE=0"
+  fi
+
+  return "$rc"
+}
+
+# ------------------------------------------------------------------------------
+# 6. Purga automática por antigüedad (purge --older-than-days N)
+# ------------------------------------------------------------------------------
+cg_quarantine_purge() {
+  local days=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --older-than-days)
+        shift
+        days="${1:-}"
+        ;;
+      --older-than-days=*)
+        days="${1#*=}"
+        ;;
+      *)
+        cg_log_error "Opción no reconocida para purge: $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  cg_require_root "quarantine purge" || return 1
+  cg_load_config
+
+  days="${days:-${CG_QUARANTINE_RETENTION_DAYS:-90}}"
+  if [[ ! "$days" =~ ^[0-9]+$ ]]; then
+    cg_log_error "Número de días inválido para --older-than-days: '${days}'"
+    return 1
+  fi
+
+  if [[ ! -r "$CG_MANIFEST_PATH" ]]; then
+    cg_log_info "Sin manifiesto de cuarentena para purgar."
+    return 0
+  fi
+
+  mkdir -p "$CG_LOCK_DIR"
+  local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
+  local rc=0
+
+  (
+    flock -x -w 10 9 || exit 1
+
+    local now_epoch max_age_sec purged_count=0
+    now_epoch="$(date -u '+%s')"
+    max_age_sec=$(( days * 86400 ))
+
+    local tmp_file
+    tmp_file="$(mktemp "${CG_QUARANTINE_DIR}/.manifest_purge.XXXXXX")"
+
+    local line_no=0
+    local qid ts uid user origin threat sha size mode path_b64 stored status row_epoch
+    while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
+      line_no=$((line_no + 1))
+      if [[ "$line_no" -eq 1 ]]; then
+        printf '%s\n' "$CG_MANIFEST_HEADER" >> "$tmp_file"
+        continue
+      fi
+      [[ -z "$qid" ]] && continue
+
+      if [[ "$status" == "quarantined" ]]; then
+        row_epoch="$(date -u -d "$ts" '+%s' 2>/dev/null || echo 0)"
+        if [[ "$row_epoch" =~ ^[0-9]+$ ]] && (( row_epoch > 0 && (now_epoch - row_epoch) >= max_age_sec )); then
+          rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}"
+          status="purged"
+          purged_count=$((purged_count + 1))
+        fi
+      fi
+
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$qid" "$ts" "$uid" "$user" "$origin" "$threat" "$sha" "$size" \
+        "$mode" "$path_b64" "$stored" "$status" >> "$tmp_file"
+    done < "$CG_MANIFEST_PATH"
+
+    chmod 0600 "$tmp_file"
+    mv -f "$tmp_file" "$CG_MANIFEST_PATH"
+    cg_log_ok "Purga de cuarentena completada (>${days} días): ${purged_count} elementos purgados."
+  ) 9>"$lock_file" || rc=$?
+
+  if [[ "$rc" -eq 0 ]] && declare -F cg_plugins_emit >/dev/null 2>&1; then
+    cg_plugins_emit "on_quarantine_change" "QUARANTINE_ID=purge" "EXIT_CODE=0"
+  fi
+
+  return "$rc"
+}

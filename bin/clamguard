@@ -1,0 +1,1211 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard — CLI y punto de entrada unificado de Workstation-ClamGuard
+# Contrato inmutable definido en .dev_cache/tool_registry.md
+# ==============================================================================
+
+set -euo pipefail
+
+# Localización de librerías (repositorio local o instalación en /usr/local/lib)
+_cg_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf 'Error fatal: no se encontró lib/core.sh de Workstation-ClamGuard.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/hw_detect.sh
+source "${CG_LIB_DIR}/hw_detect.sh"
+# shellcheck source=lib/profiles.sh
+source "${CG_LIB_DIR}/profiles.sh"
+# shellcheck source=lib/pkg_manager.sh
+source "${CG_LIB_DIR}/pkg_manager.sh"
+# shellcheck source=lib/quarantine.sh
+source "${CG_LIB_DIR}/quarantine.sh"
+# shellcheck source=lib/user_policy.sh
+source "${CG_LIB_DIR}/user_policy.sh"
+# shellcheck source=lib/notify.sh
+source "${CG_LIB_DIR}/notify.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+# shellcheck source=lib/jobs.sh
+source "${CG_LIB_DIR}/jobs.sh"
+# shellcheck source=lib/pause.sh
+source "${CG_LIB_DIR}/pause.sh"
+# shellcheck source=lib/whitelist.sh
+source "${CG_LIB_DIR}/whitelist.sh"
+# shellcheck source=lib/paths_exclusions.sh
+source "${CG_LIB_DIR}/paths_exclusions.sh"
+# shellcheck source=lib/scanner.sh
+source "${CG_LIB_DIR}/scanner.sh"
+# shellcheck source=lib/usb_guard.sh
+source "${CG_LIB_DIR}/usb_guard.sh"
+# shellcheck source=lib/plugins.sh
+source "${CG_LIB_DIR}/plugins.sh"
+# shellcheck source=lib/updater.sh
+source "${CG_LIB_DIR}/updater.sh"
+# shellcheck source=lib/tui.sh
+source "${CG_LIB_DIR}/tui.sh"
+
+# ------------------------------------------------------------------------------
+# Ayuda y versión (funcionan sin root)
+# ------------------------------------------------------------------------------
+cg_cmd_help() {
+  cat <<EOF
+Workstation-ClamGuard v${CG_VERSION} — Orquestador de Seguridad ClamAV 100% Bash
+
+Uso:
+  clamguard <subcomando> [opciones]
+
+Subcomandos disponibles:
+  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--yes]
+      Instala la suite completa ClamAV + fangfrisch y gobierna demonios según perfil.
+
+  uninstall [--purge-config] [--purge-quarantine]
+      Detiene y elimina servicios, timers y binarios instalados (preserva config/cuarentena salvo flags).
+
+  status [--json]
+      Muestra hardware detectado, perfil/rol activos, servicios, firmas, cuarentena y último escaneo (sin root).
+
+  profile <list|apply|auto> [ligero|realtime]
+      Lista perfiles, recalcula automáticamente por hardware o aplica en caliente (detiene/inicia clamd/clamonacc).
+
+  role <list|apply> [dev|office|strict]
+      Lista o aplica la plantilla global de rol de exclusiones en /etc/clamguard/config.conf.
+
+  scan <incremental|full|path|usb|device|system> [TARGET...] [--alert-only] [--no-excludes] [--light-parallel] [--list [--json]]
+      Ejecuta un escaneo bajo demanda o programado (multi-ruta %F en path, dispositivos montados en device, todo '/' OS-Safe en system).
+
+  jobs <list [--json] | pause <JOB_ID|all> | resume <JOB_ID|all> | cancel <JOB_ID|all>>
+      Lista, pausa (SIGSTOP), reanuda (SIGCONT) o cancela análisis activos o en cola.
+
+  paths <status|rt-preset|rt-add|rt-remove|onaccess-max-mb|sched-add|sched-remove|sync|test> [ARGS] [--json]
+      Gestiona rutas de Tiempo Real (ingress/full/custom), límite OnAccess (MiB), raíces programadas y verificador de rutas.
+
+  exclusions <list|add|remove|toggle|role-list> [ARGS] [--scope all|realtime|scheduled|usb] [--label TXT] [--json]
+      Gestiona exclusiones personalizadas persistentes (independientes del rol activo).
+
+  quarantine <list|restore|delete|purge|verify> [QID] [--all-users] [--older-than-days N]
+      Gestiona el manifiesto transaccional TSV v1 y aislamiento por UID/Polkit (Fase 2).
+
+  signatures <update|fangfrisch-sync|status>
+      Actualiza firmas freshclam/fangfrisch o reporta versiones locales.
+
+  pause <status|set|resume> [all|realtime|usb|scheduled] [15m|1h|until-reboot|permanent]
+      Pausa o reanuda protección por nivel y duración (sin root delega en Polkit admin).
+
+  whitelist <list|add|remove|trust-qid> [ARCHIVO|SHA256|QID] [ETIQUETA]
+      Gestiona la lista blanca criptográfica SHA-256 (.fp nativo de ClamAV).
+
+  history [--limit N]
+      Muestra los últimos N eventos de escaneo/actividad registrados (sin root).
+
+  self-test
+      Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
+
+  update [--check|--apply] [--json]
+      Comprueba sin contraseña o instala actualizaciones desde el repositorio oficial (Polkit admin).
+
+  about [--json]
+      Muestra versión, licencia GPL-2.0-or-later, créditos y aviso legal de marcas (sin root).
+
+  tray [start|stop|status|mode|style|--self-check|--control-center|--dump-state]
+      Gestiona el indicador de bandeja del sistema (XApp/Ayatana) y el Centro de Control GTK3.
+
+  tui
+      Despliega el menú interactivo ANSI.
+
+  --help, -h       Muestra esta ayuda (sin root).
+  --version, -v    Muestra la versión instalada (sin root).
+EOF
+}
+
+cg_cmd_version() {
+  printf 'clamguard %s\n' "${CG_VERSION}"
+}
+
+# ------------------------------------------------------------------------------
+# Helpers de diagnóstico para `status [--json]` (sin requerir root)
+# ------------------------------------------------------------------------------
+cg_query_service_state() {
+  local unit="${1:-}"
+  local state=""
+  if command -v systemctl >/dev/null 2>&1; then
+    state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  fi
+  state="${state%%$'\n'*}"
+  if [[ -z "$state" ]]; then
+    state="inactive"
+  fi
+  printf '%s\n' "$state"
+}
+
+cg_query_signatures_info() {
+  CG_SIG_COUNT=0
+  CG_SIG_LAST_UPDATED="not_found"
+  CG_SIG_AGE_HOURS=-1
+  CG_SIG_STALE="true"
+  local max_age_h="${CG_SIGNATURE_MAX_AGE_HOURS:-72}"
+  [[ "$max_age_h" =~ ^[0-9]+$ ]] || max_age_h=72
+
+  if [[ ! -d "$CG_VAR_CLAMAV_DIR" || ! -r "$CG_VAR_CLAMAV_DIR" ]]; then
+    return 0
+  fi
+
+  local newest_epoch=0
+  local f mtime
+  shopt -s nullglob
+  for f in \
+    "${CG_VAR_CLAMAV_DIR}"/*.cvd \
+    "${CG_VAR_CLAMAV_DIR}"/*.cld \
+    "${CG_VAR_CLAMAV_DIR}"/*.ndb \
+    "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+    "${CG_VAR_CLAMAV_DIR}"/*.hdb \
+    "${CG_VAR_CLAMAV_DIR}"/*.msb; do
+    [[ -f "$f" ]] || continue
+    CG_SIG_COUNT=$(( CG_SIG_COUNT + 1 ))
+    mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+    if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > newest_epoch )); then
+      newest_epoch="$mtime"
+    fi
+  done
+  shopt -u nullglob
+
+  if (( newest_epoch > 0 )); then
+    CG_SIG_LAST_UPDATED="$(date -u -d "@${newest_epoch}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown")"
+    local now_epoch
+    now_epoch="$(date -u '+%s')"
+    CG_SIG_AGE_HOURS=$(( (now_epoch - newest_epoch) / 3600 ))
+    (( CG_SIG_AGE_HOURS < 0 )) && CG_SIG_AGE_HOURS=0
+    if (( CG_SIG_AGE_HOURS < max_age_h )); then
+      CG_SIG_STALE="false"
+    fi
+  fi
+}
+
+cg_query_quarantine_info() {
+  CG_QUAR_ACCESSIBLE="true"
+  CG_QUAR_ACTIVE_ITEMS=0
+
+  if [[ -e "$CG_QUARANTINE_DIR" && ! -r "$CG_QUARANTINE_DIR" ]]; then
+    CG_QUAR_ACCESSIBLE="false"
+    CG_QUAR_ACTIVE_ITEMS=-1
+    return 0
+  fi
+
+  if [[ -r "$CG_MANIFEST_PATH" ]]; then
+    CG_QUAR_ACTIVE_ITEMS="$(awk -F'\t' 'NR > 1 && $12 == "quarantined" { c++ } END { print c+0 }' "$CG_MANIFEST_PATH" 2>/dev/null || echo 0)"
+  elif [[ -e "$CG_MANIFEST_PATH" ]]; then
+    CG_QUAR_ACCESSIBLE="false"
+    CG_QUAR_ACTIVE_ITEMS=-1
+  fi
+}
+
+cg_query_last_scan() {
+  local ts_file="${CG_STATE_DIR}/last_scan.ts"
+  if [[ -r "$ts_file" ]]; then
+    local val=""
+    IFS= read -r val < "$ts_file" || true
+    val="${val%$'\r'}"
+    printf '%s\n' "${val:-never}"
+  else
+    printf 'never\n'
+  fi
+}
+
+cg_cmd_status() {
+  local json_mode="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) json_mode="true" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'status': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  cg_load_config
+  cg_detect_hardware
+  cg_compute_adaptive_quotas
+
+  local installed="false"
+  [[ -f "$CG_CONFIG_FILE" ]] && installed="true"
+
+  local svc_freshclam svc_daemon svc_clamonacc svc_inc_timer svc_wk_timer
+  svc_freshclam="$(cg_query_service_state clamav-freshclam)"
+  svc_daemon="$(cg_query_service_state clamav-daemon)"
+  svc_clamonacc="$(cg_query_service_state clamav-clamonacc)"
+  svc_inc_timer="$(cg_query_service_state clamguard-incremental.timer)"
+  svc_wk_timer="$(cg_query_service_state clamguard-weekly.timer)"
+
+  cg_query_signatures_info
+  cg_query_quarantine_info
+  cg_pause_query
+  cg_activity_read
+  local last_scan
+  last_scan="$(cg_query_last_scan)"
+
+  if [[ "$json_mode" == "true" ]]; then
+    printf '{\n'
+    printf '  "version": "%s",\n' "$(cg_json_escape "$CG_VERSION")"
+    printf '  "installed": %s,\n' "$(cg_json_bool "$installed")"
+    printf '  "hardware": {\n'
+    printf '    "ram_mib": %s,\n' "$CG_HW_RAM_MIB"
+    printf '    "ram_gib": %s,\n' "$CG_HW_RAM_GIB"
+    printf '    "cpu_cores": %s,\n' "$CG_HW_CPU_CORES"
+    printf '    "arch": "%s",\n' "$(cg_json_escape "$CG_HW_ARCH")"
+    printf '    "has_battery": %s,\n' "$(cg_json_bool "$CG_HW_HAS_BATTERY")"
+    printf '    "on_ac": %s,\n' "$(cg_json_bool "$CG_HW_ON_AC")"
+    printf '    "desktop": "%s",\n' "$(cg_json_escape "$CG_HW_DESKTOP")"
+    printf '    "file_manager": "%s",\n' "$(cg_json_escape "$CG_HW_FILE_MANAGER")"
+    printf '    "supports_nemo_action": %s\n' "$(cg_json_bool "$CG_HW_SUPPORTS_NEMO_ACTION")"
+    printf '  },\n'
+    printf '  "profile": {\n'
+    printf '    "configured": "%s",\n' "$(cg_json_escape "${CG_ACTIVE_PROFILE:-auto}")"
+    printf '    "recommended": "%s",\n' "$(cg_json_escape "$CG_RECOMMENDED_PROFILE")"
+    printf '    "effective": "%s",\n' "$(cg_json_escape "$CG_EFF_PROFILE")"
+    printf '    "cpu_quota": "%s",\n' "$(cg_json_escape "$CG_EFF_CPU_QUOTA")"
+    printf '    "nice_level": %s,\n' "$CG_EFF_NICE_LEVEL"
+    printf '    "io_sched_class": "%s",\n' "$(cg_json_escape "$CG_EFF_IO_SCHED_CLASS")"
+    printf '    "on_battery_defer": %s,\n' "$(cg_json_bool "$CG_EFF_ON_BATTERY_DEFER")"
+    printf '    "fangfrisch_feeds": "%s",\n' "$(cg_json_escape "$CG_EFF_FANGFRISCH_FEEDS")"
+    printf '    "usb_max_file_mb": %s\n' "$CG_EFF_USB_MAX_FILE_MB"
+    printf '  },\n'
+    printf '  "role": {\n'
+    printf '    "active": "%s",\n' "$(cg_json_escape "${CG_ACTIVE_ROLE:-office}")"
+    printf '    "allow_user_exclusions": %s\n' "$(cg_json_bool "${CG_ALLOW_USER_EXCLUSIONS:-false}")"
+    printf '  },\n'
+    printf '  "services": {\n'
+    printf '    "clamav_freshclam": "%s",\n' "$(cg_json_escape "$svc_freshclam")"
+    printf '    "clamav_daemon": "%s",\n' "$(cg_json_escape "$svc_daemon")"
+    printf '    "clamav_clamonacc": "%s",\n' "$(cg_json_escape "$svc_clamonacc")"
+    printf '    "incremental_timer": "%s",\n' "$(cg_json_escape "$svc_inc_timer")"
+    printf '    "weekly_timer": "%s"\n' "$(cg_json_escape "$svc_wk_timer")"
+    printf '  },\n'
+    printf '  "signatures": {\n'
+    printf '    "db_files_count": %s,\n' "$CG_SIG_COUNT"
+    printf '    "last_updated": "%s",\n' "$(cg_json_escape "$CG_SIG_LAST_UPDATED")"
+    printf '    "age_hours": %s,\n' "$CG_SIG_AGE_HOURS"
+    printf '    "max_age_hours": %s,\n' "${CG_SIGNATURE_MAX_AGE_HOURS:-72}"
+    printf '    "stale": %s\n' "$(cg_json_bool "$CG_SIG_STALE")"
+    printf '  },\n'
+    printf '  "pause": {\n'
+    printf '    "active": %s,\n' "$(cg_json_bool "$CG_PAUSE_IS_ANY_ACTIVE")"
+    printf '    "scopes": "%s",\n' "$(cg_json_escape "$CG_PAUSE_ACTIVE_SCOPES")"
+    printf '    "mode": "%s",\n' "$(cg_json_escape "$CG_PAUSE_MODE")"
+    printf '    "remaining_sec": %s\n' "$CG_PAUSE_REMAINING_SEC"
+    printf '  },\n'
+    printf '  "activity": {\n'
+    printf '    "state": "%s",\n' "$(cg_json_escape "$CG_ACT_STATE")"
+    printf '    "scan_type": "%s",\n' "$(cg_json_escape "$CG_ACT_SCAN_TYPE")"
+    printf '    "current": %s,\n' "$CG_ACT_CURRENT"
+    printf '    "total": %s,\n' "$CG_ACT_TOTAL"
+    printf '    "scope": "%s"\n' "$(cg_json_escape "$CG_ACT_PUBLIC_SCOPE")"
+    printf '  },\n'
+    printf '  "quarantine": {\n'
+    printf '    "accessible": %s,\n' "$(cg_json_bool "$CG_QUAR_ACCESSIBLE")"
+    printf '    "active_items": %s\n' "$CG_QUAR_ACTIVE_ITEMS"
+    printf '  },\n'
+    local _p_excl_cnt _p_dl_warn="false"
+    _p_excl_cnt="$(cg_exclusions_count_enabled 2>/dev/null || echo 0)"
+    if cg_exclusions_has_downloads_warning 2>/dev/null; then
+      _p_dl_warn="true"
+    fi
+    printf '  "paths": {\n'
+    printf '    "realtime_preset": "%s",\n' "$(cg_json_escape "${CG_REALTIME_PRESET:-ingress}")"
+    printf '    "onaccess_max_file_mb": %s,\n' "${CG_ONACCESS_MAX_FILE_MB:-50}"
+    printf '    "custom_exclusions_count": %s,\n' "${_p_excl_cnt:-0}"
+    printf '    "downloads_excluded_warning": %s\n' "$_p_dl_warn"
+    printf '  },\n'
+    printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
+    printf '}\n'
+    return 0
+  fi
+
+  printf '%s=== Workstation-ClamGuard v%s — Estado del Sistema ===%s\n' "${CG_CLR_BOLD}" "${CG_VERSION}" "${CG_CLR_RESET}"
+  printf '  Instalado:      %s (%s)\n' "$installed" "$CG_CONFIG_FILE"
+  printf '\n%s[Hardware & Entorno]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  RAM:            %s MiB (~%s GiB)\n' "$CG_HW_RAM_MIB" "$CG_HW_RAM_GIB"
+  printf '  CPU / Arch:     %s cores (%s)\n' "$CG_HW_CPU_CORES" "$CG_HW_ARCH"
+  printf '  Energía:        Batería=%s | En AC=%s\n' "$CG_HW_HAS_BATTERY" "$CG_HW_ON_AC"
+  printf '  Escritorio:     %s (Gestor: %s | NemoAction: %s)\n' "$CG_HW_DESKTOP" "$CG_HW_FILE_MANAGER" "$CG_HW_SUPPORTS_NEMO_ACTION"
+
+  printf '\n%s[Perfil & Cuotas Adaptativas]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  Perfil:         efectivo=%s | configurado=%s | recomendado=%s\n' "$CG_EFF_PROFILE" "${CG_ACTIVE_PROFILE:-auto}" "$CG_RECOMMENDED_PROFILE"
+  printf '  Cuotas:         CPUQuota=%s | Nice=%s | IOClass=%s | BatteryDefer=%s\n' "$CG_EFF_CPU_QUOTA" "$CG_EFF_NICE_LEVEL" "$CG_EFF_IO_SCHED_CLASS" "$CG_EFF_ON_BATTERY_DEFER"
+  printf '  Fangfrisch:     %s | Límite USB: %s MiB\n' "$CG_EFF_FANGFRISCH_FEEDS" "$CG_EFF_USB_MAX_FILE_MB"
+
+  printf '\n%s[Rol & Seguridad]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  Rol Global:     %s (ALLOW_USER_EXCLUSIONS=%s)\n' "${CG_ACTIVE_ROLE:-office}" "${CG_ALLOW_USER_EXCLUSIONS:-false}"
+
+  printf '\n%s[Servicios systemd]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  freshclam:      %s\n' "$svc_freshclam"
+  printf '  clamav-daemon:  %s\n' "$svc_daemon"
+  printf '  clamonacc:      %s\n' "$svc_clamonacc"
+  printf '  timers:         incremental=%s | weekly=%s\n' "$svc_inc_timer" "$svc_wk_timer"
+
+  printf '\n%s[Firmas, Pausa & Cuarentena]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  Firmas locales: %s archivos (última: %s | desactualizadas: %s)\n' "$CG_SIG_COUNT" "$CG_SIG_LAST_UPDATED" "$CG_SIG_STALE"
+  if [[ "$CG_PAUSE_IS_ANY_ACTIVE" == "true" ]]; then
+    printf '  Pausa activa:   niveles=%s | modo=%s | restante=%ss\n' "$CG_PAUSE_ACTIVE_SCOPES" "$CG_PAUSE_MODE" "$CG_PAUSE_REMAINING_SEC"
+  else
+    printf '  Pausa activa:   ninguna\n'
+  fi
+  printf '  Actividad:      %s (%s %s/%s)\n' "$CG_ACT_STATE" "$CG_ACT_SCAN_TYPE" "$CG_ACT_CURRENT" "$CG_ACT_TOTAL"
+  if [[ "$CG_QUAR_ACCESSIBLE" == "true" ]]; then
+    printf '  Cuarentena:     %s elementos aislados\n' "$CG_QUAR_ACTIVE_ITEMS"
+  else
+    printf '  Cuarentena:     acceso restringido (usa sudo o clamguard quarantine list)\n'
+  fi
+  printf '  Último escaneo: %s\n' "$last_scan"
+}
+
+# ------------------------------------------------------------------------------
+# Subcomandos profile y role
+# ------------------------------------------------------------------------------
+cg_cmd_profile() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list)
+      cg_profile_list
+      ;;
+    auto)
+      if cg_is_root; then
+        cg_profile_apply "auto"
+      else
+        local helper=""
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$helper" profile-apply "auto"
+        else
+          cg_profile_apply "auto"
+        fi
+      fi
+      ;;
+    apply)
+      local target="${1:-}"
+      if [[ -z "$target" ]]; then
+        cg_log_error "Uso: clamguard profile apply <ligero|realtime|auto>"
+        return 1
+      fi
+      if cg_is_root; then
+        cg_profile_apply "$target"
+      else
+        local helper=""
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$helper" profile-apply "$target"
+        else
+          cg_profile_apply "$target"
+        fi
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de perfil no válida: '${action}'. Usa: list | apply <ligero|realtime|auto> | auto"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_role() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list)
+      cg_role_list
+      ;;
+    apply)
+      local target="${1:-}"
+      if [[ -z "$target" ]]; then
+        cg_log_error "Uso: clamguard role apply <dev|office|strict>"
+        return 1
+      fi
+      if cg_is_root; then
+        cg_role_apply "$target"
+      else
+        local helper=""
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$helper" role-apply "$target"
+        else
+          cg_role_apply "$target"
+        fi
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de rol no válida: '${action}'. Usa: list | apply <dev|office|strict>"
+      return 1
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------------------------
+# Subcomando quarantine (delega en clamguard-pkexec cuando no es root)
+# ------------------------------------------------------------------------------
+_cg_resolve_pkexec_helper() {
+  local self_dir
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  if [[ -n "${CG_ROOT_PREFIX:-}" ]]; then
+    if [[ -x "${CG_INSTALL_LIBEXEC_DIR}/clamguard-pkexec" ]]; then
+      printf '%s\n' "${CG_INSTALL_LIBEXEC_DIR}/clamguard-pkexec"
+    elif [[ -x "${self_dir}/clamguard-pkexec" ]]; then
+      printf '%s\n' "${self_dir}/clamguard-pkexec"
+    else
+      return 1
+    fi
+  elif [[ -x "/usr/local/libexec/clamguard/clamguard-pkexec" ]]; then
+    printf '%s\n' "/usr/local/libexec/clamguard/clamguard-pkexec"
+  else
+    return 1
+  fi
+}
+
+_cg_resolve_ops_pkexec_helper() {
+  local self_dir
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  if [[ -n "${CG_ROOT_PREFIX:-}" ]]; then
+    if [[ -x "${CG_INSTALL_LIBEXEC_DIR}/clamguard-ops-pkexec" ]]; then
+      printf '%s\n' "${CG_INSTALL_LIBEXEC_DIR}/clamguard-ops-pkexec"
+    elif [[ -x "${self_dir}/clamguard-ops-pkexec" ]]; then
+      printf '%s\n' "${self_dir}/clamguard-ops-pkexec"
+    else
+      return 1
+    fi
+  elif [[ -x "/usr/local/libexec/clamguard/clamguard-ops-pkexec" ]]; then
+    printf '%s\n' "/usr/local/libexec/clamguard/clamguard-ops-pkexec"
+  else
+    return 1
+  fi
+}
+
+cg_cmd_quarantine() {
+  local action="${1:-list}"
+  shift || true
+
+  local target_qid=""
+  local all_users="false"
+  local older_days=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all-users)
+        all_users="true"
+        ;;
+      --older-than-days)
+        shift
+        older_days="${1:-}"
+        ;;
+      --older-than-days=*)
+        older_days="${1#*=}"
+        ;;
+      *)
+        if [[ -z "$target_qid" ]]; then
+          target_qid="$1"
+        else
+          cg_log_error "Argumento inesperado para 'quarantine ${action}': $1"
+          return 1
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  if cg_is_root; then
+    case "$action" in
+      list)
+        cg_quarantine_list --all-users
+        ;;
+      restore)
+        if [[ -z "$target_qid" ]]; then
+          cg_log_error "Uso: clamguard quarantine restore <QID>"
+          return 1
+        fi
+        cg_quarantine_restore "$target_qid" --caller-uid 0
+        ;;
+      delete)
+        if [[ -z "$target_qid" ]]; then
+          cg_log_error "Uso: clamguard quarantine delete <QID>"
+          return 1
+        fi
+        cg_quarantine_delete "$target_qid" --caller-uid 0
+        ;;
+      verify)
+        if [[ -n "$target_qid" ]]; then
+          cg_quarantine_verify "$target_qid"
+        else
+          cg_quarantine_verify
+        fi
+        ;;
+      purge)
+        if [[ -n "$older_days" ]]; then
+          cg_quarantine_purge --older-than-days "$older_days"
+        else
+          cg_quarantine_purge
+        fi
+        ;;
+      *)
+        cg_log_error "Acción de cuarentena no válida: '${action}'. Usa: list | restore <QID> | delete <QID> | purge [--older-than-days N] | verify [QID]"
+        return 1
+        ;;
+    esac
+    return $?
+  fi
+
+  # Usuario estándar sin root: delegar en Polkit Nivel 1 (propio) o Nivel 3 (admin global)
+  if ! command -v pkexec >/dev/null 2>&1; then
+    cg_log_error "No se encontró 'pkexec' en PATH para elevar la operación de cuarentena."
+    return 1
+  fi
+
+  if [[ "$all_users" == "true" ]]; then
+    if [[ "$action" != "list" ]]; then
+      cg_log_error "La opción '--all-users' solo aplica a 'quarantine list'."
+      return 1
+    fi
+    local adm_helper=""
+    adm_helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+    pkexec "$adm_helper" "quarantine-list-all"
+    return $?
+  fi
+
+  case "$action" in
+    list|restore|delete)
+      if [[ "$action" != "list" && -z "$target_qid" ]]; then
+        cg_log_error "Uso: clamguard quarantine ${action} <QID>"
+        return 1
+      fi
+      local helper=""
+      if helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)"; then
+        if [[ "$action" == "list" ]]; then
+          pkexec "$helper" "quarantine-list"
+        else
+          pkexec "$helper" "quarantine-${action}" "$target_qid"
+        fi
+      elif helper="$(_cg_resolve_pkexec_helper 2>/dev/null)"; then
+        if [[ "$action" == "list" ]]; then
+          pkexec "$helper" "quarantine-list"
+        else
+          pkexec "$helper" "quarantine-${action}" "$target_qid"
+        fi
+      else
+        cg_log_error "No se encontró el helper privilegiado 'clamguard-ops-pkexec' ni 'clamguard-pkexec'."
+        return 1
+      fi
+      ;;
+    verify)
+      local ops_helper=""
+      ops_helper="$(_cg_resolve_ops_pkexec_helper)" || { cg_log_error "Helper clamguard-ops-pkexec no encontrado."; return 1; }
+      if [[ -n "$target_qid" ]]; then
+        pkexec "$ops_helper" "quarantine-verify" "$target_qid"
+      else
+        pkexec "$ops_helper" "quarantine-verify"
+      fi
+      ;;
+    purge)
+      local adm_helper=""
+      adm_helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+      if [[ -n "$older_days" ]]; then
+        pkexec "$adm_helper" "quarantine-purge" "$older_days"
+      else
+        pkexec "$adm_helper" "quarantine-purge"
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de cuarentena no válida: '${action}'. Usa: list | restore <QID> | delete <QID> | purge | verify"
+      return 1
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------------------------
+# Subcomandos scan y signatures (Fase 3)
+# ------------------------------------------------------------------------------
+cg_cmd_scan() {
+  local mode="${1:-}"
+  shift || true
+  case "$mode" in
+    incremental)
+      cg_scan_incremental "$@"
+      ;;
+    full)
+      cg_scan_full "$@"
+      ;;
+    path)
+      cg_scan_path "$@"
+      ;;
+    usb)
+      if declare -F cg_usb_scan >/dev/null 2>&1; then
+        cg_usb_scan "$@"
+      else
+        cg_cmd_stub "scan usb" "Fase 4 (Guardián Hotplug USB/LUKS)"
+      fi
+      ;;
+    device)
+      cg_scan_device "$@"
+      ;;
+    system)
+      cg_scan_system "$@"
+      ;;
+    *)
+      cg_log_error "Modo de escaneo no válido: '${mode}'. Usa: incremental | full | path <TARGET...> | usb [TARGET] | device [--list|<TARGET>] | system [--no-excludes]"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_jobs() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list)
+      cg_jobs_list "$@"
+      ;;
+    pause|resume|cancel)
+      local target="${1:-}"
+      if [[ -z "$target" ]]; then
+        cg_log_error "Uso: clamguard jobs ${action} <JOB_ID|all>"
+        return 1
+      fi
+      if cg_is_root; then
+        case "$action" in
+          pause)  cg_job_pause "$target" --admin ;;
+          resume) cg_job_resume "$target" --admin ;;
+          cancel) cg_job_cancel "$target" --admin ;;
+        esac
+        return $?
+      fi
+      local my_uid="${EUID:-$(id -u)}"
+      if [[ "$target" != "all" ]]; then
+        local ops_helper="" adm_helper="" rc=0
+        if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$ops_helper" "job-${action}" "$target" || rc=$?
+          if (( rc == 126 )) && adm_helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)"; then
+            pkexec "$adm_helper" "job-${action}-any" "$target"
+            return $?
+          fi
+          return "$rc"
+        fi
+      fi
+      local adm_helper=""
+      if adm_helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+        pkexec "$adm_helper" "job-${action}-any" "$target"
+      else
+        case "$action" in
+          pause)  cg_job_pause "$target" --caller-uid "$my_uid" ;;
+          resume) cg_job_resume "$target" --caller-uid "$my_uid" ;;
+          cancel) cg_job_cancel "$target" --caller-uid "$my_uid" ;;
+        esac
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de jobs no válida: '${action}'. Usa: list [--json] | pause <ID|all> | resume <ID|all> | cancel <ID|all>"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_signatures() {
+  local action="${1:-status}"
+  shift || true
+  case "$action" in
+    status)
+      cg_signatures_status "$@"
+      ;;
+    update)
+      if cg_is_root; then
+        cg_signatures_update "$@"
+      else
+        local ops_helper=""
+        if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$ops_helper" signatures-update
+        else
+          cg_signatures_update "$@"
+        fi
+      fi
+      ;;
+    fangfrisch-sync)
+      if cg_is_root; then
+        cg_signatures_fangfrisch_sync "$@"
+      else
+        local ops_helper=""
+        if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+          pkexec "$ops_helper" fangfrisch-sync
+        else
+          cg_signatures_fangfrisch_sync "$@"
+        fi
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de firmas no válida: '${action}'. Usa: status | update | fangfrisch-sync"
+      return 1
+      ;;
+  esac
+}
+
+_cg_resolve_admin_pkexec_helper() {
+  local self_dir
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  if [[ -n "${CG_ROOT_PREFIX:-}" ]]; then
+    if [[ -x "${CG_INSTALL_LIBEXEC_DIR}/clamguard-admin-pkexec" ]]; then
+      printf '%s\n' "${CG_INSTALL_LIBEXEC_DIR}/clamguard-admin-pkexec"
+    elif [[ -x "${self_dir}/clamguard-admin-pkexec" ]]; then
+      printf '%s\n' "${self_dir}/clamguard-admin-pkexec"
+    else
+      return 1
+    fi
+  elif [[ -x "/usr/local/libexec/clamguard/clamguard-admin-pkexec" ]]; then
+    printf '%s\n' "/usr/local/libexec/clamguard/clamguard-admin-pkexec"
+  else
+    return 1
+  fi
+}
+
+cg_cmd_pause() {
+  local action="${1:-status}"
+  shift || true
+  case "$action" in
+    status)
+      cg_pause_status
+      ;;
+    set)
+      if cg_is_root; then
+        cg_pause_set "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" pause-set "$@"
+      fi
+      ;;
+    resume)
+      if cg_is_root; then
+        cg_pause_resume "$@"
+      else
+        local helper=""
+        if helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)"; then
+          pkexec "$helper" pause-resume "$@"
+        elif helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)"; then
+          pkexec "$helper" pause-resume "$@"
+        else
+          cg_log_error "Helper Polkit para reanudar protección no encontrado."
+          return 1
+        fi
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de pausa no válida: '${action}'. Usa: status | set <nivel> <duración> | resume [nivel]"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_whitelist() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list)
+      cg_whitelist_list
+      ;;
+    add)
+      if cg_is_root; then
+        cg_whitelist_add_file "$@"
+      else
+        local filepath="${1:-}" label="${2:-}"
+        if [[ -z "$filepath" ]]; then
+          cg_log_error "Uso: clamguard whitelist add <ARCHIVO> [ETIQUETA]"
+          return 1
+        fi
+        local helper="" b64_file="" b64_lbl=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        b64_file="$(cg_b64url_encode "$filepath")"
+        if [[ -n "$label" ]]; then
+          b64_lbl="$(cg_b64url_encode "$label")"
+          pkexec "$helper" whitelist-add "$b64_file" "$b64_lbl"
+        else
+          pkexec "$helper" whitelist-add "$b64_file"
+        fi
+      fi
+      ;;
+    trust-qid)
+      if cg_is_root; then
+        cg_whitelist_trust_qid "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" whitelist-trust-qid "$@"
+      fi
+      ;;
+    remove)
+      if cg_is_root; then
+        cg_whitelist_remove "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" whitelist-remove "$@"
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de lista blanca no válida: '${action}'. Usa: list | add <ARCHIVO> | trust-qid <QID> | remove <SHA256>"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_paths() {
+  local action="${1:-status}"
+  shift || true
+  case "$action" in
+    status)
+      cg_paths_status "$@"
+      ;;
+    test)
+      cg_paths_test "$@"
+      ;;
+    sync)
+      if cg_is_root; then
+        cg_realtime_sync_clamd_config "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" paths-sync
+      fi
+      ;;
+    rt-preset)
+      if cg_is_root; then
+        cg_paths_set_rt_preset "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" paths-rt-preset "$@"
+      fi
+      ;;
+    rt-add|rt-remove|sched-add|sched-remove)
+      local dir="${1:-}"
+      if [[ -z "$dir" ]]; then
+        cg_log_error "Uso: clamguard paths ${action} <DIRECTORIO>"
+        return 1
+      fi
+      if cg_is_root; then
+        case "$action" in
+          rt-add)       cg_paths_rt_add "$dir" ;;
+          rt-remove)    cg_paths_rt_remove "$dir" ;;
+          sched-add)    cg_paths_sched_add "$dir" ;;
+          sched-remove) cg_paths_sched_remove "$dir" ;;
+        esac
+      else
+        local helper="" b64=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        b64="$(cg_b64url_encode "$dir")"
+        pkexec "$helper" "paths-${action}" "$b64"
+      fi
+      ;;
+    onaccess-max-mb)
+      if cg_is_root; then
+        cg_paths_set_onaccess_max_mb "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" paths-onaccess-max-mb "$@"
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de rutas no válida: '${action}'. Usa: status | test <RUTA> | rt-preset | rt-add | rt-remove | onaccess-max-mb | sched-add | sched-remove | sync"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_exclusions() {
+  local action="${1:-list}"
+  shift || true
+  case "$action" in
+    list)
+      cg_exclusions_list "$@"
+      ;;
+    role-list)
+      cg_exclusions_role_list "$@"
+      ;;
+    add)
+      if cg_is_root; then
+        cg_exclusions_add "$@"
+      else
+        local scope="all" label="Personalizada" pat=""
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --scope)   shift; scope="${1:-all}" ;;
+            --scope=*) scope="${1#*=}" ;;
+            --label)   shift; label="${1:-Personalizada}" ;;
+            --label=*) label="${1#*=}" ;;
+            *)         pat="$1" ;;
+          esac
+          shift
+        done
+        if [[ -z "$pat" ]]; then
+          cg_log_error "Uso: clamguard exclusions add <RUTA_O_COMODIN> [--scope all|realtime|scheduled|usb] [--label TXT]"
+          return 1
+        fi
+        local helper="" b64_pat="" b64_lbl=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        b64_pat="$(cg_b64url_encode "$pat")"
+        b64_lbl="$(cg_b64url_encode "$label")"
+        pkexec "$helper" exclusions-add "$scope" "$b64_pat" "$b64_lbl"
+      fi
+      ;;
+    remove)
+      if cg_is_root; then
+        cg_exclusions_remove "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" exclusions-remove "$@"
+      fi
+      ;;
+    toggle)
+      if cg_is_root; then
+        cg_exclusions_toggle "$@"
+      else
+        local helper=""
+        helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
+        pkexec "$helper" exclusions-toggle "$@"
+      fi
+      ;;
+    *)
+      cg_log_error "Acción de exclusiones no válida: '${action}'. Usa: list | role-list | add | remove | toggle"
+      return 1
+      ;;
+  esac
+}
+
+cg_cmd_tray() {
+  local self_dir repo_root tray_bin=""
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  repo_root="$(cd "${self_dir}/.." && pwd)"
+  if [[ -x "${repo_root}/desktop/clamguard-tray" ]]; then
+    tray_bin="${repo_root}/desktop/clamguard-tray"
+  elif [[ -x "${CG_INSTALL_LIBEXEC_DIR}/clamguard-tray" ]]; then
+    tray_bin="${CG_INSTALL_LIBEXEC_DIR}/clamguard-tray"
+  elif [[ -x "/usr/local/libexec/clamguard/clamguard-tray" ]]; then
+    tray_bin="/usr/local/libexec/clamguard/clamguard-tray"
+  fi
+
+  local sub="${1:-}"
+  local lock_file="${XDG_RUNTIME_DIR:-/tmp}/clamguard-tray-${EUID:-$(id -u)}.lock"
+
+  case "$sub" in
+    mode)
+      local val="${2:-}"
+      if [[ -z "$val" ]]; then
+        cg_log_error "Uso: clamguard tray mode <always|activity-only|disabled>"
+        return 1
+      fi
+      cg_user_policy_save_key "${HOME:-}" "CG_USER_TRAY_MODE" "$val"
+      return $?
+      ;;
+    style)
+      local val="${2:-}"
+      if [[ -z "$val" ]]; then
+        cg_log_error "Uso: clamguard tray style <color|symbolic>"
+        return 1
+      fi
+      cg_user_policy_save_key "${HOME:-}" "CG_USER_TRAY_ICON_STYLE" "$val"
+      return $?
+      ;;
+    status)
+      local pid=""
+      if [[ -r "$lock_file" ]]; then
+        pid="$(tr -cd '0-9' < "$lock_file" 2>/dev/null || true)"
+      fi
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        cg_log_ok "Applet de bandeja activo (PID=${pid})."
+        return 0
+      else
+        cg_log_info "Applet de bandeja detenido."
+        return 3
+      fi
+      ;;
+    stop)
+      local pid=""
+      if [[ -r "$lock_file" ]]; then
+        pid="$(tr -cd '0-9' < "$lock_file" 2>/dev/null || true)"
+      fi
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 0.3
+        cg_log_ok "Applet de bandeja detenido (PID=${pid})."
+      else
+        cg_log_info "El applet de bandeja no estaba en ejecución."
+      fi
+      return 0
+      ;;
+    start)
+      shift || true
+      if [[ -z "$tray_bin" ]]; then
+        cg_log_error "No se encontró el ejecutable 'clamguard-tray'."
+        return 1
+      fi
+      local pid=""
+      if [[ -r "$lock_file" ]]; then
+        pid="$(tr -cd '0-9' < "$lock_file" 2>/dev/null || true)"
+      fi
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        cg_log_info "Applet de bandeja ya está en ejecución (PID=${pid})."
+        return 0
+      fi
+      nohup "$tray_bin" "$@" >/dev/null 2>&1 &
+      cg_log_ok "Applet de bandeja iniciado en segundo plano (PID=$!)."
+      return 0
+      ;;
+  esac
+
+  if [[ -n "$tray_bin" ]]; then
+    exec "$tray_bin" "$@"
+  else
+    cg_log_error "No se encontró el ejecutable 'clamguard-tray'."
+    return 1
+  fi
+}
+
+cg_cmd_update() {
+  local mode="apply"
+  local json_mode="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check) mode="check" ;;
+      --apply) mode="apply" ;;
+      --json)  json_mode="true" ;;
+      --yes)   ;;
+      *)
+        cg_log_error "Opción no reconocida para 'update': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  if [[ "$mode" == "check" ]]; then
+    if [[ "$json_mode" == "true" ]]; then
+      cg_update_check --json
+    else
+      cg_update_check
+    fi
+  else
+    cg_update_apply
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# Stubs controlados para futuras fases
+# ------------------------------------------------------------------------------
+cg_cmd_stub() {
+  local cmd="${1:-}"
+  local phase="${2:-próxima fase}"
+  cg_log_info "Subcomando '${cmd}' programado para ${phase} (stub controlado en Fase 1)."
+  return 2
+}
+
+# ------------------------------------------------------------------------------
+# Dispatcher principal
+# ------------------------------------------------------------------------------
+main() {
+  if [[ $# -eq 0 ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+      cg_tui_main
+    else
+      cg_cmd_help
+    fi
+    return 0
+  fi
+
+  local subcmd="$1"
+  shift
+
+  case "$subcmd" in
+    --help|-h|help)
+      cg_cmd_help
+      ;;
+    --version|-v|version)
+      cg_cmd_version
+      ;;
+    status)
+      cg_cmd_status "$@"
+      ;;
+    profile)
+      cg_cmd_profile "$@"
+      ;;
+    role)
+      cg_cmd_role "$@"
+      ;;
+    install)
+      cg_pkg_install "$@"
+      ;;
+    uninstall)
+      cg_pkg_uninstall "$@"
+      ;;
+    quarantine)
+      cg_cmd_quarantine "$@"
+      ;;
+    scan)
+      cg_cmd_scan "$@"
+      ;;
+    jobs)
+      cg_cmd_jobs "$@"
+      ;;
+    signatures)
+      cg_cmd_signatures "$@"
+      ;;
+    pause)
+      cg_cmd_pause "$@"
+      ;;
+    whitelist)
+      cg_cmd_whitelist "$@"
+      ;;
+    paths)
+      cg_cmd_paths "$@"
+      ;;
+    exclusions)
+      cg_cmd_exclusions "$@"
+      ;;
+    history)
+      cg_history_list "$@"
+      ;;
+    tray)
+      cg_cmd_tray "$@"
+      ;;
+    self-test)
+      cg_self_test "$@"
+      ;;
+    about)
+      cg_about_show "$@"
+      ;;
+    update)
+      cg_cmd_update "$@"
+      ;;
+    tui)
+      cg_tui_main "$@"
+      ;;
+    *)
+      cg_log_error "Subcomando desconocido: '${subcmd}'. Ejecuta 'clamguard --help'."
+      return 1
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# bin/clamguard-pkexec — Helper Privilegiado Polkit con Aislamiento por UID
+# Contrato inmutable: .dev_cache/tool_registry.md (Sección 3)
+# ==============================================================================
+
+set -euo pipefail
+
+# Endurecer PATH en producción para impedir hijacking bajo elevación Polkit
+if [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
+  export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 1: Validación estricta de privilegios y PKEXEC_UID numérico
+# ------------------------------------------------------------------------------
+CURRENT_EUID="${EUID:-$(id -u)}"
+SANDBOX_MODE="false"
+if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" ]]; then
+  SANDBOX_MODE="true"
+fi
+
+if [[ "$SANDBOX_MODE" != "true" && "$CURRENT_EUID" -ne 0 ]]; then
+  printf '[❌] clamguard-pkexec: debe ejecutarse con privilegios elevados vía pkexec.\n' >&2
+  exit 126
+fi
+
+CALLER_UID=""
+if [[ -n "${PKEXEC_UID:-}" ]]; then
+  if [[ ! "${PKEXEC_UID}" =~ ^[0-9]+$ ]]; then
+    printf '[❌] clamguard-pkexec: PKEXEC_UID inválido (no numérico).\n' >&2
+    exit 126
+  fi
+  CALLER_UID="$PKEXEC_UID"
+else
+  if [[ "$CURRENT_EUID" -ne 0 ]]; then
+    printf '[❌] clamguard-pkexec: PKEXEC_UID ausente.\n' >&2
+    exit 126
+  fi
+  CALLER_UID="0"
+fi
+
+# ------------------------------------------------------------------------------
+# Invariante 2: Rechazo de argumentos con metacaracteres o rutas relativas
+# ------------------------------------------------------------------------------
+if [[ $# -lt 1 ]]; then
+  printf '[❌] Uso: clamguard-pkexec <quarantine-list|quarantine-restore|quarantine-delete|quarantine-isolate-own|scan-cancel-own|usb-action> [ARGS]\n' >&2
+  exit 64
+fi
+
+for _arg in "$@"; do
+  if [[ -z "$_arg" || "$_arg" == *".."* || ! "$_arg" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '[❌] clamguard-pkexec: argumento rechazado por validación de seguridad.\n' >&2
+    exit 64
+  fi
+done
+
+# ------------------------------------------------------------------------------
+# Carga de librerías del núcleo
+# ------------------------------------------------------------------------------
+_cg_pkexec_resolve_lib_dir() {
+  local self_dir parent_dir prefix
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  parent_dir="$(cd "${self_dir}/.." && pwd)"
+  prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -f "${parent_dir}/lib/core.sh" ]]; then
+    printf '%s\n' "${parent_dir}/lib"
+  elif [[ -f "${prefix}/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "${prefix}/usr/local/lib/clamguard"
+  elif [[ -f "/usr/local/lib/clamguard/core.sh" ]]; then
+    printf '%s\n' "/usr/local/lib/clamguard"
+  else
+    printf '[❌] clamguard-pkexec: no se encontró lib/core.sh.\n' >&2
+    exit 1
+  fi
+}
+
+CG_LIB_DIR="$(_cg_pkexec_resolve_lib_dir)"
+
+# shellcheck source=lib/core.sh
+source "${CG_LIB_DIR}/core.sh"
+# shellcheck source=lib/quarantine.sh
+source "${CG_LIB_DIR}/quarantine.sh"
+# shellcheck source=lib/activity.sh
+source "${CG_LIB_DIR}/activity.sh"
+
+# ------------------------------------------------------------------------------
+# Despacho de acciones permitidas con Invariante 3 (OWNER_UID == PKEXEC_UID)
+# ------------------------------------------------------------------------------
+ACTION="$1"
+shift
+
+case "$ACTION" in
+  quarantine-list)
+    if [[ $# -ne 0 ]]; then
+      cg_log_error "quarantine-list no acepta argumentos adicionales."
+      exit 64
+    fi
+    if [[ "$CALLER_UID" == "0" ]]; then
+      cg_quarantine_list --all-users
+    else
+      cg_quarantine_list --uid "$CALLER_UID"
+    fi
+    ;;
+
+  quarantine-restore)
+    if [[ $# -ne 1 ]]; then
+      cg_log_error "Uso: quarantine-restore <QID>"
+      exit 64
+    fi
+    if ! cg_quarantine_validate_qid "$1"; then
+      cg_log_error "Formato de QID inválido: '$1'"
+      exit 64
+    fi
+    cg_quarantine_restore "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  quarantine-delete)
+    if [[ $# -ne 1 ]]; then
+      cg_log_error "Uso: quarantine-delete <QID>"
+      exit 64
+    fi
+    if ! cg_quarantine_validate_qid "$1"; then
+      cg_log_error "Formato de QID inválido: '$1'"
+      exit 64
+    fi
+    cg_quarantine_delete "$1" --caller-uid "$CALLER_UID"
+    ;;
+
+  quarantine-isolate-own)
+    if [[ $# -lt 1 || $# -gt 2 ]]; then
+      cg_log_error "Uso: quarantine-isolate-own <B64URL_PATH> [THREAT_NAME]"
+      exit 64
+    fi
+    B64URL_PATH="$1"
+    THREAT_NAME="${2:-User-Detected-Threat}"
+    DECODED_TARGET=""
+    cg_b64url_decode_to_var DECODED_TARGET "$B64URL_PATH"
+    if [[ -z "$DECODED_TARGET" || "$DECODED_TARGET" != /* || "$DECODED_TARGET" == *"/../"* || "$DECODED_TARGET" == *"/.." ]]; then
+      cg_log_error "Ruta decodificada inválida o insegura."
+      exit 64
+    fi
+    if [[ -L "$DECODED_TARGET" || ! -f "$DECODED_TARGET" ]]; then
+      cg_log_error "Objetivo no válido (enlace simbólico o inexistente)."
+      exit 1
+    fi
+    FILE_OWNER_UID="$(stat -c '%u' -- "$DECODED_TARGET" 2>/dev/null || echo -1)"
+    if [[ "$SANDBOX_MODE" == "true" && -n "${CG_SANDBOX_FILE_OWNER_UID:-}" && "${CG_SANDBOX_FILE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+      FILE_OWNER_UID="$CG_SANDBOX_FILE_OWNER_UID"
+    fi
+    if [[ "$CALLER_UID" != "0" && "$FILE_OWNER_UID" != "$CALLER_UID" ]]; then
+      cg_log_error "Acceso denegado: el archivo pertenece al UID ${FILE_OWNER_UID} (invocador: ${CALLER_UID})."
+      exit 126
+    fi
+    cg_quarantine_isolate --print-qid "$DECODED_TARGET" "$THREAT_NAME" "manual"
+    ;;
+
+  scan-cancel-own)
+    if [[ $# -ne 0 ]]; then
+      cg_log_error "scan-cancel-own no acepta argumentos adicionales."
+      exit 64
+    fi
+    cg_activity_cancel --caller-uid "$CALLER_UID"
+    ;;
+
+  usb-action)
+    if [[ $# -ne 2 ]]; then
+      cg_log_error "Uso: usb-action <quarantine|ignore> <SESSION_TOKEN>"
+      exit 64
+    fi
+    USB_DECISION="$1"
+    USB_TOKEN="$2"
+    case "$USB_DECISION" in
+      quarantine|ignore) ;;
+      *)
+        cg_log_error "Decisión USB inválida: '${USB_DECISION}' (esperado: quarantine|ignore)."
+        exit 64
+        ;;
+    esac
+    if [[ ! "$USB_TOKEN" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
+      cg_log_error "SESSION_TOKEN inválido."
+      exit 64
+    fi
+
+    cg_init_paths
+    SESSION_DIR="${CG_STATE_DIR}/usb-sessions"
+    SESSION_FILE="${SESSION_DIR}/${USB_TOKEN}.session"
+    DECISION_FILE="${SESSION_DIR}/${USB_TOKEN}.decision"
+
+    if [[ ! -f "$SESSION_FILE" || -L "$SESSION_FILE" ]]; then
+      cg_log_error "Sesión USB inexistente o expirada: ${USB_TOKEN}"
+      exit 1
+    fi
+
+    if [[ "$CALLER_UID" != "0" ]]; then
+      SESSION_UID="$(awk -F'=' '/^SESSION_UID=/{gsub(/^["'\'']|["'\'']$/,"",$2); print $2; exit}' "$SESSION_FILE")"
+      if [[ "$SESSION_UID" != "$CALLER_UID" ]]; then
+        cg_log_error "Acceso denegado: la sesión USB ${USB_TOKEN} pertenece a otro usuario."
+        exit 126
+      fi
+    fi
+
+    TMP_DEC="$(mktemp "${SESSION_DIR}/.dec.XXXXXX")"
+    printf 'DECISION="%s"\nCALLER_UID="%s"\n' "$USB_DECISION" "$CALLER_UID" > "$TMP_DEC"
+    chmod 0600 "$TMP_DEC"
+    mv -f "$TMP_DEC" "$DECISION_FILE"
+    cg_log_ok "Decisión USB '${USB_DECISION}' registrada para sesión ${USB_TOKEN}."
+    ;;
+
+  *)
+    cg_log_error "Acción Polkit no permitida: '${ACTION}'"
+    exit 64
+    ;;
+esac

@@ -1,0 +1,11 @@
+# Contexto local de desarrollo y agentes IA (estrictamente aislado del repositorio productivo)
+.dev_cache/
+.agents/
+
+# Archivos temporales, sandboxes y logs locales
+scratch/
+*.tmp
+*.log
+*.swp
+*~
+.DS_Store

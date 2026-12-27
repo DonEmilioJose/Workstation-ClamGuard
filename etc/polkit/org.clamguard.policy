@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Workstation-ClamGuard</vendor>
+  <vendor_url>https://github.com/Workstation-ClamGuard</vendor_url>
+
+  <action id="org.clamguard.ops">
+    <description>Run defensive Workstation-ClamGuard operations (updates, scans, own quarantine listing and own job control)</description>
+    <description xml:lang="es">Ejecutar operaciones defensivas de Workstation-ClamGuard (firmas, escaneos, listar cuarentena propia y controlar análisis propios)</description>
+    <message>Defensive Workstation-ClamGuard operation in active local session.</message>
+    <message xml:lang="es">Operación defensiva de Workstation-ClamGuard en sesión local activa.</message>
+    <defaults>
+      <allow_any>yes</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/clamguard/clamguard-ops-pkexec</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+
+  <action id="org.clamguard.pkexec">
+    <description>Manage personal ClamAV quarantine items and USB threat confirmations</description>
+    <description xml:lang="es">Gestionar elementos propios en cuarentena y confirmaciones USB de Workstation-ClamGuard</description>
+    <message>Authentication is required to manage your quarantined files in Workstation-ClamGuard.</message>
+    <message xml:lang="es">Se requiere autenticación para gestionar tus archivos en cuarentena de Workstation-ClamGuard.</message>
+    <defaults>
+      <allow_any>auth_self_keep</allow_any>
+      <allow_inactive>auth_self_keep</allow_inactive>
+      <allow_active>auth_self_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/clamguard/clamguard-pkexec</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+
+  <action id="org.clamguard.admin">
+    <description>Manage global Workstation-ClamGuard profile, role, pause, whitelist and signature updates</description>
+    <description xml:lang="es">Administrar perfil global, rol, pausas, lista blanca SHA-256 y firmas de Workstation-ClamGuard</description>
+    <message>Administrator authentication is required to change system-wide Workstation-ClamGuard settings.</message>
+    <message xml:lang="es">Se requiere autenticación de administrador para modificar la configuración global de Workstation-ClamGuard.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/clamguard/clamguard-admin-pkexec</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <path class="warning" d="M12 2.4L4.4 5.7v6c0 4.8 3.2 9.1 7.6 10.2 4.4-1.1 7.6-5.4 7.6-10.2v-6L12 2.4z" fill="none" stroke="#bebebe" stroke-width="2" stroke-linejoin="round"/>
+  <rect class="warning" x="9.0" y="8.6" width="2.0" height="6.8" rx="0.6" fill="#bebebe"/>
+  <rect class="warning" x="13.0" y="8.6" width="2.0" height="6.8" rx="0.6" fill="#bebebe"/>
+</svg>

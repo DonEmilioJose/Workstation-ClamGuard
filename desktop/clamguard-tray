@@ -1,0 +1,2960 @@
+#!/usr/bin/env python3
+"""
+desktop/clamguard-tray — Applet de Bandeja (XApp.StatusIcon / Ayatana)
+y Centro de Control GTK3 de 4 Pestañas para Workstation-ClamGuard.
+
+Dependencias: exclusivamente Python 3 stdlib + bindings GI preinstalados del SO
+(GLib, Gio, Gtk 3.0, GdkPixbuf, XApp 1.0 primario / AyatanaAppIndicator3 0.1 fallback).
+Cero paquetes pip. 0% CPU en reposo mediante Gio.FileMonitor.
+"""
+
+import argparse
+import base64
+import calendar
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# ------------------------------------------------------------------------------
+# Carga segura de GI (sin Gtk.init() a nivel de módulo -> 100% headless-safe)
+# ------------------------------------------------------------------------------
+HAS_GI = False
+HAS_XAPP = False
+HAS_AYATANA = False
+GLib = Gio = GObject = Gtk = GdkPixbuf = Pango = XApp = AyatanaAppIndicator3 = None
+
+try:
+    import gi
+
+    gi.require_version("GLib", "2.0")
+    gi.require_version("Gio", "2.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf as _GdkPixbuf
+    from gi.repository import Gio as _Gio
+    from gi.repository import GLib as _GLib
+    from gi.repository import GObject as _GObject
+    from gi.repository import Gtk as _Gtk
+    from gi.repository import Pango as _Pango
+
+    GLib, Gio, GObject, Gtk, GdkPixbuf, Pango = (
+        _GLib,
+        _Gio,
+        _GObject,
+        _Gtk,
+        _GdkPixbuf,
+        _Pango,
+    )
+    HAS_GI = True
+
+    try:
+        gi.require_version("XApp", "1.0")
+        from gi.repository import XApp as _XApp
+
+        XApp = _XApp
+        HAS_XAPP = True
+    except (ImportError, ValueError):
+        HAS_XAPP = False
+
+    try:
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3 as _Ayatana
+
+        AyatanaAppIndicator3 = _Ayatana
+        HAS_AYATANA = True
+    except (ImportError, ValueError):
+        HAS_AYATANA = False
+except (ImportError, ValueError):
+    HAS_GI = False
+
+
+SVG_STATES = ("active", "scanning", "paused", "warning", "threat")
+ACTIVE_JOB_STATES = (
+    "queued",
+    "preparing",
+    "scanning",
+    "scan_paused",
+    "awaiting_decision",
+    "updating",
+    "activating_realtime",
+    "self_testing",
+    "vault_op",
+    "completed",
+)
+CONTROL_CENTER_TAB_TITLES = (
+    "Estado y Actividad",
+    "Cuarentena",
+    "Lista Blanca (.fp)",
+    "Rutas y Exclusiones",
+    "Historial y Preferencias",
+)
+STATE_LABELS_ES = {
+    "active": "Protegido",
+    "scanning": "Actividad en curso",
+    "paused": "Protección en pausa",
+    "warning": "Atención (revisar firmas o avisos)",
+    "threat": "Amenaza reciente detectada",
+}
+PAUSE_SCOPES = (
+    ("all", "Toda la protección"),
+    ("realtime", "Tiempo real (clamd / clamonacc)"),
+    ("usb", "Guardia USB"),
+    ("scheduled", "Escaneos programados"),
+)
+PAUSE_DURATIONS = (
+    ("15m", "Durante 15 minutos"),
+    ("1h", "Durante 1 hora"),
+    ("until-reboot", "Hasta el próximo reinicio"),
+    ("permanent", "Permanentemente…"),
+)
+
+
+# ------------------------------------------------------------------------------
+# Resolución de rutas con soporte universal CG_ROOT_PREFIX
+# ------------------------------------------------------------------------------
+class GuardPaths:
+    def __init__(self):
+        prefix = os.environ.get("CG_ROOT_PREFIX", "").rstrip("/")
+        self.prefix = prefix
+        self.script_path = Path(__file__).resolve()
+        self.repo_root = self.script_path.parent.parent
+
+        self.etc_dir = Path(f"{prefix}/etc/clamguard")
+        self.config_file = self.etc_dir / "config.conf"
+        self.pause_persist_file = self.etc_dir / "pause.conf"
+        self.whitelist_file = self.etc_dir / "whitelist.tsv"
+        self.exclusions_file = self.etc_dir / "exclusions.tsv"
+
+        self.run_dir = Path(f"{prefix}/var/tmp/clamguard")
+        self.jobs_dir = self.run_dir / "jobs"
+        self.activity_file = self.run_dir / "activity.state"
+        self.pause_runtime_file = self.run_dir / "pause.state"
+
+        self.state_dir = Path(f"{prefix}/var/lib/clamguard")
+        self.history_file = self.state_dir / "history.tsv"
+        self.manifest_file = Path(f"{prefix}/var/quarantine/clamguard/manifest.tsv")
+
+        self.user_home = Path(os.environ.get("HOME", str(Path.home())))
+        self.user_conf_dir = self.user_home / ".config/clamguard"
+        self.user_conf_file = self.user_conf_dir / "user.conf"
+        self.user_cache_dir = self.user_home / ".cache/clamguard"
+        self.user_jobs_dir = self.user_cache_dir / "jobs"
+        self.user_activity_file = self.user_cache_dir / "activity.state"
+        self.user_history_file = self.user_cache_dir / "history.tsv"
+        self.threat_ack_file = self.user_cache_dir / "threat_ack.epoch"
+
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+        self.lock_file = Path(runtime_dir) / f"clamguard-tray-{os.getuid()}.lock"
+        self.cc_open_flag = Path(runtime_dir) / f"clamguard-cc-open-{os.getuid()}.flag"
+
+        self.cli_bin = self._resolve_bin(
+            [
+                self.repo_root / "bin/clamguard",
+                Path(f"{prefix}/usr/local/bin/clamguard"),
+                Path("/usr/local/bin/clamguard"),
+            ]
+        )
+        self.user_pkexec_bin = self._resolve_bin(
+            [
+                Path(f"{prefix}/usr/local/libexec/clamguard/clamguard-pkexec"),
+                self.repo_root / "bin/clamguard-pkexec",
+                Path("/usr/local/libexec/clamguard/clamguard-pkexec"),
+            ]
+        )
+        self.admin_pkexec_bin = self._resolve_bin(
+            [
+                Path(f"{prefix}/usr/local/libexec/clamguard/clamguard-admin-pkexec"),
+                self.repo_root / "bin/clamguard-admin-pkexec",
+                Path("/usr/local/libexec/clamguard/clamguard-admin-pkexec"),
+            ]
+        )
+        self.ops_pkexec_bin = self._resolve_bin(
+            [
+                Path(f"{prefix}/usr/local/libexec/clamguard/clamguard-ops-pkexec"),
+                self.repo_root / "bin/clamguard-ops-pkexec",
+                Path("/usr/local/libexec/clamguard/clamguard-ops-pkexec"),
+            ]
+        )
+        self.icons_dir = self._resolve_dir(
+            [
+                self.repo_root / "desktop/icons",
+                Path(f"{prefix}/usr/share/icons/hicolor/scalable/status"),
+                Path(f"{prefix}/usr/local/share/clamguard/desktop/icons"),
+                Path("/usr/share/icons/hicolor/scalable/status"),
+            ]
+        )
+
+    @staticmethod
+    def _resolve_bin(candidates):
+        for path in candidates:
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        return str(candidates[0])
+
+    @staticmethod
+    def _resolve_dir(candidates):
+        for path in candidates:
+            if path.is_dir() and (path / "clamguard-active.svg").is_file():
+                return path
+        return candidates[0]
+
+
+# ------------------------------------------------------------------------------
+# Parsers puros sin eval/shell y helpers criptográficos/DAC
+# ------------------------------------------------------------------------------
+def parse_kv_file(filepath: Path) -> dict:
+    data = {}
+    try:
+        if filepath.is_symlink() or not filepath.is_file():
+            return data
+        if filepath.stat().st_size > 131072:
+            return data
+        with filepath.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and (
+                    (val[0] == '"' and val[-1] == '"')
+                    or (val[0] == "'" and val[-1] == "'")
+                ):
+                    val = val[1:-1]
+                data[key] = val
+    except OSError:
+        return {}
+    return data
+
+
+def save_user_prefs(paths: GuardPaths, updates: dict) -> None:
+    allowed = {
+        "CG_USER_TRAY_MODE": {"always", "activity-only", "disabled"},
+        "CG_USER_TRAY_ICON_STYLE": {"color", "symbolic"},
+        "CG_USER_NOTIFY_LEVEL": {"all", "threats-only", "silent"},
+        "CG_USER_LIGHT_PARALLEL": {"true", "false"},
+    }
+    for k, v in updates.items():
+        if k not in allowed or v not in allowed[k]:
+            raise ValueError(f"Preferencia inválida: {k}={v}")
+
+    paths.user_conf_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths.user_conf_dir, 0o700)
+    if paths.user_conf_file.is_symlink():
+        raise OSError("Zero-Trust: rechazado enlace simbólico en user.conf")
+
+    existing = parse_kv_file(paths.user_conf_file)
+    existing.update(updates)
+
+    ordered_keys = (
+        "CG_USER_NOTIFY_LEVEL",
+        "CG_USER_TRAY_MODE",
+        "CG_USER_TRAY_ICON_STYLE",
+        "CG_USER_LIGHT_PARALLEL",
+        "CG_USER_EXTRA_SCAN_PATHS",
+        "CG_USER_EXCLUDE_PATTERNS",
+    )
+    lines = ["# Preferencias de usuario Workstation-ClamGuard (0600)\n"]
+    for key in ordered_keys:
+        if key in existing and existing[key] != "":
+            safe_val = existing[key].replace('"', "'").replace("\n", " ")
+            lines.append(f'{key}="{safe_val}"\n')
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".uconf.", dir=str(paths.user_conf_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, paths.user_conf_file)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def b64url_encode(raw_text: str) -> str:
+    return (
+        base64.urlsafe_b64encode(raw_text.encode("utf-8"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+
+def iso_to_epoch(iso_str: str) -> int:
+    if not iso_str:
+        return 0
+    try:
+        st = time.strptime(iso_str.strip(), "%Y-%m-%dT%H:%M:%SZ")
+        return int(calendar.timegm(st))
+    except ValueError:
+        return 0
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.environ.get("CG_SKIP_PID_CHECK", "0") == "1":
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def read_history_rows(paths: GuardPaths, limit: int = 50) -> list:
+    rows = []
+    for hfile in (paths.history_file, paths.user_history_file):
+        if not hfile.is_file() or hfile.is_symlink():
+            continue
+        try:
+            with hfile.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh):
+                    if idx == 0:
+                        continue
+                    parts = line.rstrip("\r\n").split("\t")
+                    if len(parts) < 8:
+                        continue
+                    rows.append(
+                        {
+                            "timestamp": parts[0],
+                            "event_type": parts[1],
+                            "owner_uid": parts[2],
+                            "public_scope": parts[3],
+                            "files_scanned": parts[4],
+                            "threats_found": parts[5],
+                            "duration_sec": parts[6],
+                            "result": parts[7],
+                        }
+                    )
+        except OSError:
+            continue
+    # Deduplicar y ordenar descendente por timestamp ISO
+    seen = set()
+    unique = []
+    for r in sorted(rows, key=lambda x: x["timestamp"], reverse=True):
+        sig = (r["timestamp"], r["event_type"], r["owner_uid"], r["public_scope"], r["result"])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        unique.append(r)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def read_whitelist_rows(paths: GuardPaths) -> list:
+    rows = []
+    if not paths.whitelist_file.is_file() or paths.whitelist_file.is_symlink():
+        return rows
+    try:
+        with paths.whitelist_file.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx == 0:
+                    continue
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) < 5:
+                    continue
+                rows.append(
+                    {
+                        "sha256": parts[0],
+                        "size_bytes": parts[1],
+                        "added_iso": parts[2],
+                        "label": parts[3],
+                        "orig_qid": parts[4],
+                    }
+                )
+    except OSError:
+        return []
+    return rows
+
+
+def read_threat_ack_epoch(paths: GuardPaths) -> int:
+    try:
+        if paths.threat_ack_file.is_file() and not paths.threat_ack_file.is_symlink():
+            raw = paths.threat_ack_file.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                return int(raw)
+    except OSError:
+        pass
+    return 0
+
+
+def write_threat_ack_epoch(paths: GuardPaths, epoch: int = None) -> None:
+    if epoch is None:
+        epoch = int(time.time())
+    paths.user_cache_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths.user_cache_dir, 0o700)
+    paths.threat_ack_file.write_text(f"{epoch}\n", encoding="utf-8")
+    os.chmod(paths.threat_ack_file, 0o600)
+
+
+def list_mounted_usb_paths() -> list:
+    user = os.environ.get("USER", "")
+    if not user:
+        try:
+            import pwd
+
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:
+            user = ""
+    mounts = []
+    if not user:
+        return mounts
+    prefix = os.environ.get("CG_ROOT_PREFIX", "").rstrip("/")
+    for base in (Path(f"{prefix}/media/{user}"), Path(f"{prefix}/run/media/{user}")):
+        if not base.is_dir():
+            continue
+        try:
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    mounts.append(str(child))
+        except OSError:
+            continue
+    return mounts
+
+
+# ------------------------------------------------------------------------------
+# Modelo de Estado y Máquina de Escudos (100% testeable headless)
+# ------------------------------------------------------------------------------
+def parse_pause_live(paths: GuardPaths, now_epoch: int = None) -> dict:
+    if now_epoch is None:
+        now_epoch = int(time.time())
+    persist = parse_kv_file(paths.pause_persist_file)
+    runtime = parse_kv_file(paths.pause_runtime_file)
+
+    active_scopes = []
+    mode = "none"
+    max_remaining = 0
+
+    for sc, key_suffix in (
+        ("all", "ALL"),
+        ("realtime", "REALTIME"),
+        ("usb", "USB"),
+        ("scheduled", "SCHEDULED"),
+    ):
+        perm = persist.get(f"CG_PERM_PAUSE_{key_suffix}", "false") == "true"
+        rt = runtime.get(f"CG_PAUSE_{key_suffix}", "none")
+        is_act = False
+        if perm:
+            is_act = True
+            mode = "permanent"
+        elif rt == "until-reboot":
+            is_act = True
+            if mode == "none":
+                mode = "until-reboot"
+        elif rt.startswith("until:"):
+            raw_ep = rt.split(":", 1)[1]
+            if raw_ep.isdigit():
+                ep = int(raw_ep)
+                if now_epoch < ep:
+                    is_act = True
+                    rem = ep - now_epoch
+                    if rem > max_remaining:
+                        max_remaining = rem
+                    if mode == "none":
+                        mode = "timed"
+        if is_act:
+            active_scopes.append(sc)
+
+    return {
+        "active": len(active_scopes) > 0,
+        "scopes": ",".join(active_scopes),
+        "mode": mode,
+        "remaining_sec": max_remaining,
+    }
+
+
+def parse_activity_live(paths: GuardPaths) -> dict:
+    pub = parse_kv_file(paths.activity_file)
+    priv = parse_kv_file(paths.user_activity_file)
+
+    # Elegir registro activo (público o privado de usuario sin root)
+    pub_state = pub.get("CG_ACT_STATE", "idle")
+    priv_state = priv.get("CG_ACT_STATE", "idle")
+
+    chosen = pub if pub_state != "idle" else (priv if priv_state != "idle" else pub)
+    state = chosen.get("CG_ACT_STATE", "idle")
+    pid = int(chosen.get("CG_ACT_PID", "0") or 0) if chosen.get("CG_ACT_PID", "0").isdigit() else 0
+    if state != "idle" and pid > 0 and not pid_is_alive(pid):
+        state = "idle"
+        pid = 0
+
+    def _to_int(val, default=0):
+        return int(val) if str(val).isdigit() else default
+
+    owner_uid = _to_int(chosen.get("CG_ACT_OWNER_UID", "0"), 0)
+    private_target = ""
+    if owner_uid == os.getuid() and priv.get("CG_ACT_PRIVATE_TARGET"):
+        private_target = priv.get("CG_ACT_PRIVATE_TARGET", "")
+
+    return {
+        "state": state,
+        "scan_type": chosen.get("CG_ACT_SCAN_TYPE", "none") if state != "idle" else "none",
+        "current": _to_int(chosen.get("CG_ACT_CURRENT", "0"), 0) if state != "idle" else 0,
+        "total": _to_int(chosen.get("CG_ACT_TOTAL", "0"), 0) if state != "idle" else 0,
+        "pid": pid,
+        "owner_uid": owner_uid,
+        "public_scope": chosen.get("CG_ACT_PUBLIC_SCOPE", "") if state != "idle" else "",
+        "private_target": private_target if state != "idle" else "",
+    }
+
+
+def get_current_username() -> str:
+    env_u = os.environ.get("CG_SANDBOX_CALLER_USER") or os.environ.get("USER", "")
+    if env_u:
+        return env_u
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return ""
+
+
+def fetch_mounted_devices(paths: GuardPaths) -> list:
+    try:
+        proc = subprocess.run(
+            [paths.cli_bin, "scan", "device", "--list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, list):
+                return parsed
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return [
+        {
+            "device": "mounted",
+            "label": os.path.basename(mp),
+            "size": "?",
+            "fstype": "mounted",
+            "mountpoint": mp,
+            "removable": True,
+        }
+        for mp in list_mounted_usb_paths()
+    ]
+
+
+def parse_jobs_live(paths: GuardPaths, now_epoch: int = None) -> list:
+    if now_epoch is None:
+        now_epoch = int(time.time())
+
+    def _to_int(val, default=0):
+        s = str(val)
+        return int(s) if s.isdigit() else default
+
+    my_uid = os.getuid()
+    by_id = {}
+    for jdir in (paths.jobs_dir, paths.user_jobs_dir):
+        if not jdir.is_dir() or jdir.is_symlink():
+            continue
+        try:
+            files = sorted(jdir.glob("J-*.state"))
+        except OSError:
+            continue
+        for jf in files:
+            kv = parse_kv_file(jf)
+            jid = kv.get("CG_JOB_ID", "")
+            if not jid:
+                continue
+            state = kv.get("CG_JOB_STATE", "idle")
+            if state not in ACTIVE_JOB_STATES:
+                continue
+            super_pid = _to_int(kv.get("CG_JOB_SUPER_PID", "0"), 0)
+            hold_until = _to_int(kv.get("CG_JOB_HOLD_UNTIL_EPOCH", "0"), 0)
+            if state == "completed":
+                if hold_until <= now_epoch:
+                    continue
+            else:
+                if super_pid > 0 and not pid_is_alive(super_pid):
+                    continue
+
+            owner_uid = _to_int(kv.get("CG_JOB_OWNER_UID", "0"), 0)
+            priv_target = ""
+            if owner_uid == my_uid and kv.get("CG_JOB_PRIVATE_TARGET"):
+                priv_target = kv.get("CG_JOB_PRIVATE_TARGET", "")
+
+            rec = {
+                "job_id": jid,
+                "state": state,
+                "phase": kv.get("CG_JOB_PHASE_LABEL", ""),
+                "scan_type": kv.get("CG_JOB_SCAN_TYPE", "path"),
+                "current": _to_int(kv.get("CG_JOB_CURRENT", "0"), 0),
+                "total": _to_int(kv.get("CG_JOB_TOTAL", "0"), 0),
+                "super_pid": super_pid,
+                "engine_pid": _to_int(kv.get("CG_JOB_ENGINE_PID", "0"), 0),
+                "owner_uid": owner_uid,
+                "session_user": kv.get("CG_JOB_SESSION_USER", ""),
+                "public_scope": kv.get("CG_JOB_PUBLIC_SCOPE", ""),
+                "private_target": priv_target,
+                "started_epoch": _to_int(kv.get("CG_JOB_STARTED_EPOCH", "0"), 0),
+                "paused_epoch": _to_int(kv.get("CG_JOB_PAUSED_EPOCH", "0"), 0),
+                "hold_until_epoch": hold_until,
+                "result": kv.get("CG_JOB_RESULT", ""),
+            }
+            if jid in by_id:
+                # Enriquecer private_target desde copia ~/.cache manteniendo datos frescos
+                if priv_target and not by_id[jid]["private_target"]:
+                    by_id[jid]["private_target"] = priv_target
+            else:
+                by_id[jid] = rec
+
+    jobs = sorted(by_id.values(), key=lambda x: (x["started_epoch"], x["job_id"]))
+    return jobs
+
+
+def parse_user_prefs(paths: GuardPaths) -> dict:
+    kv = parse_kv_file(paths.user_conf_file)
+    tray_mode = kv.get("CG_USER_TRAY_MODE", "always")
+    if tray_mode not in ("always", "activity-only", "disabled"):
+        tray_mode = "always"
+    icon_style = kv.get("CG_USER_TRAY_ICON_STYLE", "color")
+    if icon_style not in ("color", "symbolic"):
+        icon_style = "color"
+    notify_level = kv.get("CG_USER_NOTIFY_LEVEL", "all")
+    if notify_level not in ("all", "threats-only", "silent"):
+        notify_level = "all"
+    light_parallel = kv.get("CG_USER_LIGHT_PARALLEL", "false") == "true"
+    return {
+        "tray_mode": tray_mode,
+        "icon_style": icon_style,
+        "notify_level": notify_level,
+        "light_parallel": light_parallel,
+    }
+
+
+def compute_shield_state(
+    activity: dict,
+    pause: dict,
+    signatures: dict,
+    history: list,
+    threat_ack_epoch: int = 0,
+    quarantine_active_items: int = -1,
+    downloads_excluded_warning: bool = False,
+    jobs: list = None,
+) -> str:
+    if (jobs and len(jobs) > 0) or activity.get("state") in ACTIVE_JOB_STATES:
+        return "scanning"
+
+    if quarantine_active_items > 0:
+        return "threat"
+
+    if history:
+        latest = history[0]
+        try:
+            threats = int(latest.get("threats_found", "0"))
+        except ValueError:
+            threats = 0
+        if threats > 0 and iso_to_epoch(latest.get("timestamp", "")) > threat_ack_epoch:
+            return "threat"
+
+    if pause.get("active", False):
+        return "paused"
+
+    if signatures.get("stale", False) or downloads_excluded_warning:
+        return "warning"
+
+    return "active"
+
+
+def compute_visibility(tray_mode: str, shield_state: str) -> bool:
+    if tray_mode == "disabled":
+        return False
+    if tray_mode == "activity-only":
+        return shield_state != "active"
+    return True
+
+
+def compute_icon_path(icons_dir: Path, shield_state: str, icon_style: str) -> str:
+    state = shield_state if shield_state in SVG_STATES else "active"
+    suffix = "-symbolic" if icon_style == "symbolic" else ""
+    return str(icons_dir / f"clamguard-{state}{suffix}.svg")
+
+
+def compute_label(activity: dict, shield_state: str, jobs: list = None) -> str:
+    extra = 0
+    src = activity
+    if jobs:
+        src = jobs[0]
+        extra = max(0, len(jobs) - 1)
+
+    act_state = src.get("state", "idle")
+    cur = int(src.get("current", 0))
+    tot = int(src.get("total", 0))
+    base_lbl = ""
+
+    if act_state == "scanning":
+        base_lbl = f"{cur}/{tot}" if tot > 0 else "Escaneando…"
+    elif act_state == "scan_paused":
+        base_lbl = f"En pausa {cur}/{tot}" if tot > 0 else "En pausa"
+    elif act_state == "queued":
+        base_lbl = "En cola"
+    elif act_state == "preparing":
+        base_lbl = "Preparando…"
+    elif act_state == "awaiting_decision":
+        base_lbl = "Alerta USB…"
+    elif act_state == "completed":
+        base_lbl = "100%"
+    elif act_state == "updating":
+        base_lbl = "Firmas…"
+    elif act_state == "activating_realtime":
+        base_lbl = "Tiempo real…"
+    elif act_state == "self_testing":
+        base_lbl = "Autoprueba…"
+    elif act_state == "vault_op":
+        base_lbl = "Cuarentena…"
+    elif shield_state == "paused":
+        return "Pausa"
+
+    if base_lbl and extra > 0:
+        return f"{base_lbl} (+{extra})"
+    return base_lbl
+
+
+def compute_tooltip(snapshot: dict) -> str:
+    state = snapshot["shield_state"]
+    prof = snapshot.get("profile", {}).get("effective", "desconocido")
+    role = snapshot.get("role", {}).get("active", "desconocido")
+    sigs = snapshot.get("signatures", {})
+    act = snapshot.get("activity", {})
+    jobs = snapshot.get("jobs", [])
+    pause = snapshot.get("pause", {})
+
+    lines = [
+        f"Workstation ClamGuard — {STATE_LABELS_ES.get(state, state)}",
+        f"Perfil: {prof} | Rol: {role}",
+    ]
+
+    if jobs:
+        for jb in jobs[:4]:
+            cur = int(jb.get("current", 0))
+            tot = int(jb.get("total", 0))
+            target = (
+                jb.get("private_target")
+                if jb.get("owner_uid") == os.getuid() and jb.get("private_target")
+                else jb.get("public_scope")
+            )
+            phase = jb.get("phase") or jb.get("state")
+            if tot > 0:
+                pct = min(100, int((cur * 100) / tot))
+                lines.append(f"• [{phase}] {cur}/{tot} ({pct}%) — {target or jb.get('scan_type')}")
+            else:
+                lines.append(f"• [{phase}] — {target or jb.get('scan_type')}")
+        if len(jobs) > 4:
+            lines.append(f"• (+{len(jobs) - 4} tareas adicionales)")
+    elif act.get("state") in ACTIVE_JOB_STATES:
+        cur = int(act.get("current", 0))
+        tot = int(act.get("total", 0))
+        target = (
+            act.get("private_target")
+            if act.get("owner_uid") == os.getuid() and act.get("private_target")
+            else act.get("public_scope")
+        )
+        if tot > 0:
+            pct = min(100, int((cur * 100) / tot))
+            lines.append(f"Actividad: {cur}/{tot} ({pct}%) — {target or act.get('scan_type')}")
+        else:
+            lines.append(f"Actividad: {act.get('state')} — {target or act.get('scan_type')}")
+
+    if pause.get("active"):
+        scopes = pause.get("scopes", "all")
+        rem = int(pause.get("remaining_sec", 0))
+        if rem > 0:
+            mins = max(1, (rem + 59) // 60)
+            lines.append(f"Pausa activa ({scopes}): ~{mins} min restantes")
+        else:
+            lines.append(f"Pausa activa ({scopes}): {pause.get('mode', 'activa')}")
+
+    age_h = sigs.get("age_hours", -1)
+    max_h = sigs.get("max_age_hours", 72)
+    if age_h >= 0:
+        stale_txt = " [CADUCADAS]" if sigs.get("stale") else " [OK]"
+        lines.append(f"Firmas: hace {age_h}h (máx {max_h}h){stale_txt}")
+    else:
+        lines.append("Firmas: sin bases detectadas [CADUCADAS]")
+
+    if snapshot.get("paths", {}).get("downloads_excluded_warning"):
+        lines.append("⚠ Aviso: Carpeta Descargas excluida por regla activa")
+
+    return "\n".join(lines)
+
+
+def build_cancel_command(paths: GuardPaths, activity: dict) -> list:
+    if int(activity.get("owner_uid", 0)) == os.getuid():
+        return ["pkexec", paths.user_pkexec_bin, "scan-cancel-own"]
+    return ["pkexec", paths.admin_pkexec_bin, "scan-cancel-any"]
+
+
+def build_admin_command(paths: GuardPaths, *args: str) -> list:
+    return ["pkexec", paths.admin_pkexec_bin, *args]
+
+
+def build_ops_command(paths: GuardPaths, *args: str) -> list:
+    return ["pkexec", paths.ops_pkexec_bin, *args]
+
+
+def build_job_control_command(paths: GuardPaths, action: str, job: dict) -> list:
+    jid = job.get("job_id", "")
+    cur_user = get_current_username()
+    is_own = int(job.get("owner_uid", 0)) == os.getuid()
+    is_session_usb = (
+        job.get("scan_type") in ("usb", "device")
+        and bool(job.get("session_user"))
+        and job.get("session_user") == cur_user
+    )
+    if jid and (is_own or is_session_usb):
+        return build_ops_command(paths, f"job-{action}", jid)
+    if jid:
+        return build_admin_command(paths, f"job-{action}-any", jid)
+    if action == "cancel":
+        return build_cancel_command(paths, job)
+    return build_admin_command(paths, f"job-{action}-any", "all")
+
+
+def build_user_pkexec_command(paths: GuardPaths, *args: str) -> list:
+    return ["pkexec", paths.user_pkexec_bin, *args]
+
+
+# ------------------------------------------------------------------------------
+# Helpers de Rutas Real-Time/Programadas y Exclusiones Persistentes (ADR-008)
+# ------------------------------------------------------------------------------
+def read_exclusions_rows(paths: GuardPaths) -> list:
+    rows = []
+    if not paths.exclusions_file.is_file() or paths.exclusions_file.is_symlink():
+        return rows
+    try:
+        with paths.exclusions_file.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx == 0:
+                    continue
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) < 7:
+                    continue
+                rows.append(
+                    {
+                        "rule_id": parts[0],
+                        "enabled": parts[1] == "true",
+                        "kind": parts[2],
+                        "scope": parts[3],
+                        "pattern": parts[4],
+                        "created_iso": parts[5],
+                        "label": parts[6],
+                    }
+                )
+    except OSError:
+        return []
+    return rows
+
+
+def fetch_paths_status(paths: GuardPaths) -> dict:
+    default = {
+        "realtime_preset": "ingress",
+        "onaccess_max_file_mb": 50,
+        "custom_exclusions_count": 0,
+        "downloads_excluded_warning": False,
+        "realtime_watch_dirs": [],
+        "scheduled_targets": [],
+    }
+    try:
+        proc = subprocess.run(
+            [paths.cli_bin, "paths", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                default.update(parsed)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return default
+
+
+def fetch_role_exclusions(paths: GuardPaths) -> dict:
+    default = {"role": "office", "patterns": []}
+    try:
+        proc = subprocess.run(
+            [paths.cli_bin, "exclusions", "role-list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                default.update(parsed)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return default
+
+
+def run_path_test_query(paths: GuardPaths, candidate_path: str) -> dict:
+    try:
+        proc = subprocess.run(
+            [paths.cli_bin, "paths", "test", candidate_path, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return {"error": "No se pudo verificar la ruta", "path": candidate_path}
+
+
+def build_paths_rt_preset_cmd(paths: GuardPaths, preset: str) -> list:
+    return build_admin_command(paths, "paths-rt-preset", preset)
+
+
+def build_paths_dir_cmd(paths: GuardPaths, action: str, directory: str) -> list:
+    return build_admin_command(paths, f"paths-{action}", b64url_encode(directory))
+
+
+def build_paths_max_mb_cmd(paths: GuardPaths, mb: int) -> list:
+    return build_admin_command(paths, "paths-onaccess-max-mb", str(int(mb)))
+
+
+def build_exclusion_add_cmd(
+    paths: GuardPaths, scope: str, pattern: str, label: str = "Personalizada"
+) -> list:
+    return build_admin_command(
+        paths,
+        "exclusions-add",
+        scope,
+        b64url_encode(pattern),
+        b64url_encode(label or "Personalizada"),
+    )
+
+
+def build_exclusion_toggle_cmd(paths: GuardPaths, rule_id: str, enabled: bool) -> list:
+    return build_admin_command(
+        paths, "exclusions-toggle", rule_id, "true" if enabled else "false"
+    )
+
+
+def build_exclusion_remove_cmd(paths: GuardPaths, rule_id: str) -> list:
+    return build_admin_command(paths, "exclusions-remove", rule_id)
+
+
+class StateManager:
+    def __init__(self, paths: GuardPaths):
+        self.paths = paths
+        self.base_status = {}
+
+    def refresh_base_status(self) -> dict:
+        try:
+            proc = subprocess.run(
+                [self.paths.cli_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                self.base_status = json.loads(proc.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return self.base_status
+
+    def get_snapshot(self, refresh_status: bool = False) -> dict:
+        if refresh_status or not self.base_status:
+            self.refresh_base_status()
+
+        base = self.base_status or {}
+        hw = base.get("hardware", {})
+        prof = base.get("profile", {})
+        role = base.get("role", {})
+        sigs = base.get("signatures", {"stale": True, "age_hours": -1, "max_age_hours": 72})
+        quar = base.get("quarantine", {"accessible": False, "active_items": -1})
+        paths_info = base.get(
+            "paths",
+            {
+                "realtime_preset": "ingress",
+                "onaccess_max_file_mb": 50,
+                "custom_exclusions_count": 0,
+                "downloads_excluded_warning": False,
+            },
+        )
+
+        activity = parse_activity_live(self.paths)
+        jobs = parse_jobs_live(self.paths)
+        if not jobs and activity.get("state") in ACTIVE_JOB_STATES:
+            jobs = [
+                {
+                    "job_id": "",
+                    "state": activity.get("state", "scanning"),
+                    "phase": "",
+                    "scan_type": activity.get("scan_type", "path"),
+                    "current": int(activity.get("current", 0)),
+                    "total": int(activity.get("total", 0)),
+                    "super_pid": int(activity.get("pid", 0)),
+                    "engine_pid": int(activity.get("pid", 0)),
+                    "owner_uid": int(activity.get("owner_uid", 0)),
+                    "session_user": "",
+                    "public_scope": activity.get("public_scope", ""),
+                    "private_target": activity.get("private_target", ""),
+                    "started_epoch": 0,
+                    "paused_epoch": 0,
+                    "hold_until_epoch": 0,
+                    "result": "",
+                }
+            ]
+        elif jobs and activity.get("state") == "idle":
+            j0 = jobs[0]
+            activity = {
+                "state": j0["state"],
+                "scan_type": j0["scan_type"],
+                "current": j0["current"],
+                "total": j0["total"],
+                "pid": j0["engine_pid"] or j0["super_pid"],
+                "owner_uid": j0["owner_uid"],
+                "public_scope": j0["public_scope"],
+                "private_target": j0["private_target"],
+            }
+
+        pause = parse_pause_live(self.paths)
+        user_prefs = parse_user_prefs(self.paths)
+        history = read_history_rows(self.paths, limit=50)
+        ack_epoch = read_threat_ack_epoch(self.paths)
+
+        shield_state = compute_shield_state(
+            activity=activity,
+            pause=pause,
+            signatures=sigs,
+            history=history,
+            threat_ack_epoch=ack_epoch,
+            quarantine_active_items=int(quar.get("active_items", -1)),
+            downloads_excluded_warning=bool(paths_info.get("downloads_excluded_warning", False)),
+            jobs=jobs,
+        )
+        visible = compute_visibility(user_prefs["tray_mode"], shield_state)
+        icon_path = compute_icon_path(
+            self.paths.icons_dir, shield_state, user_prefs["icon_style"]
+        )
+        label = compute_label(activity, shield_state, jobs=jobs)
+        ram_mib = int(hw.get("ram_mib", 0) or 0)
+
+        snap = {
+            "shield_state": shield_state,
+            "visible": visible,
+            "icon_path": icon_path,
+            "label": label,
+            "ram_warning_required": ram_mib > 0 and ram_mib < 15500,
+            "light_parallel": user_prefs["light_parallel"],
+            "hardware": hw,
+            "profile": prof,
+            "role": role,
+            "signatures": sigs,
+            "quarantine": quar,
+            "paths": paths_info,
+            "pause": pause,
+            "activity": activity,
+            "jobs": jobs,
+            "user_prefs": user_prefs,
+            "history_count": len(history),
+        }
+        snap["tooltip"] = compute_tooltip(snap)
+        return snap
+
+
+# ------------------------------------------------------------------------------
+# Verificación Headless (--self-check)
+# ------------------------------------------------------------------------------
+def run_self_check(paths: GuardPaths) -> int:
+    errors = []
+    if not HAS_GI:
+        errors.append("No se pudo importar PyGObject / Gtk 3.0")
+    tray_backend = "xapp" if HAS_XAPP else ("ayatana" if HAS_AYATANA else "none")
+    if tray_backend == "none":
+        errors.append("Ni XApp 1.0 ni AyatanaAppIndicator3 0.1 están disponibles")
+
+    # Validar los 10 SVG XML
+    svg_count = 0
+    for st in SVG_STATES:
+        for suffix in ("", "-symbolic"):
+            svg_file = paths.icons_dir / f"clamguard-{st}{suffix}.svg"
+            if not svg_file.is_file():
+                errors.append(f"SVG faltante: {svg_file}")
+                continue
+            try:
+                tree = ET.parse(svg_file)
+                root = tree.getroot()
+                if not root.tag.endswith("svg"):
+                    errors.append(f"SVG sin raíz <svg>: {svg_file}")
+                else:
+                    svg_count += 1
+            except ET.ParseError as exc:
+                errors.append(f"XML inválido en {svg_file}: {exc}")
+
+    # Validar máquina de estados en los 5 estados deterministas
+    if compute_shield_state({"state": "idle"}, {"active": False}, {"stale": False}, []) != "active":
+        errors.append("Estado active falló")
+    if compute_shield_state({"state": "idle"}, {"active": False}, {"stale": True}, []) != "warning":
+        errors.append("Estado warning falló")
+    if compute_shield_state({"state": "idle"}, {"active": True}, {"stale": True}, []) != "paused":
+        errors.append("Estado paused no priorizó sobre warning")
+    if (
+        compute_shield_state(
+            {"state": "idle"},
+            {"active": True},
+            {"stale": False},
+            [{"timestamp": "2099-01-01T00:00:00Z", "threats_found": "1"}],
+            threat_ack_epoch=100,
+        )
+        != "threat"
+    ):
+        errors.append("Estado threat falló")
+    if (
+        compute_shield_state(
+            {"state": "scanning"},
+            {"active": True},
+            {"stale": True},
+            [{"timestamp": "2099-01-01T00:00:00Z", "threats_found": "1"}],
+        )
+        != "scanning"
+    ):
+        errors.append("Estado scanning no tuvo prioridad máxima")
+
+    # Validar visibilidad
+    if compute_visibility("always", "active") is not True:
+        errors.append("Visibilidad always falló")
+    if compute_visibility("activity-only", "active") is not False:
+        errors.append("Visibilidad activity-only idle falló")
+    if compute_visibility("activity-only", "scanning") is not True:
+        errors.append("Visibilidad activity-only scanning falló")
+    if compute_visibility("disabled", "threat") is not False:
+        errors.append("Visibilidad disabled falló")
+
+    # Validar comandos Polkit (usuario + admin + Fase 008/009 Base64URL)
+    own_cancel = build_cancel_command(paths, {"owner_uid": os.getuid()})
+    adm_cancel = build_cancel_command(paths, {"owner_uid": os.getuid() + 999})
+    if "scan-cancel-own" not in own_cancel or "scan-cancel-any" not in adm_cancel:
+        errors.append("Constructor de comandos Polkit cancel falló")
+
+    if compute_shield_state({"state": "idle"}, {"active": False}, {"stale": False}, [], downloads_excluded_warning=True) != "warning":
+        errors.append("Aviso downloads_excluded_warning no activó estado warning")
+
+    sample_cmds = (
+        build_paths_rt_preset_cmd(paths, "ingress"),
+        build_paths_dir_cmd(paths, "rt-add", "/home/user/Proyectos"),
+        build_paths_max_mb_cmd(paths, 50),
+        build_exclusion_add_cmd(paths, "all", "*.iso", "ISOs"),
+        build_exclusion_toggle_cmd(paths, "EX-20261225120000-abcdef", False),
+        build_exclusion_remove_cmd(paths, "EX-20261225120000-abcdef"),
+    )
+    for sc in sample_cmds:
+        for arg in sc[2:]:
+            if "/" in arg or "*" in arg or ".." in arg:
+                errors.append(f"Argumento Polkit inseguro en {sc}")
+
+    report = {
+        "ok": len(errors) == 0,
+        "tray_backend": tray_backend,
+        "has_xapp": HAS_XAPP,
+        "has_ayatana": HAS_AYATANA,
+        "svg_count": svg_count,
+        "control_center_tabs": len(CONTROL_CENTER_TAB_TITLES),
+        "icons_dir": str(paths.icons_dir),
+        "cli_bin": paths.cli_bin,
+        "errors": errors,
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if not errors else 1
+
+
+# ------------------------------------------------------------------------------
+# Ejecutor asíncrono no-bloqueante para GTK3
+# ------------------------------------------------------------------------------
+def run_async_command(argv: list, on_done=None):
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:
+        if on_done:
+            on_done(1, "", str(exc))
+        return
+
+    def _poll():
+        rc = proc.poll()
+        if rc is None:
+            return True
+        out, err = proc.communicate()
+        if on_done:
+            on_done(rc, out, err)
+        return False
+
+    GLib.timeout_add(180, _poll)
+
+
+def open_terminal_tui(cli_bin: str):
+    candidates = (
+        ("x-terminal-emulator", ["-e", cli_bin, "tui"]),
+        ("gnome-terminal", ["--", cli_bin, "tui"]),
+        ("xfce4-terminal", ["-e", f"{cli_bin} tui"]),
+        ("mate-terminal", ["-e", f"{cli_bin} tui"]),
+        ("xterm", ["-e", cli_bin, "tui"]),
+    )
+    for term, args in candidates:
+        exe = shutil.which(term)
+        if exe:
+            subprocess.Popen([exe, *args], start_new_session=True)
+            return True
+    return False
+
+
+# ------------------------------------------------------------------------------
+# Centro de Control GTK3 de 5 Pestañas (T7.3 + T9.2)
+# ------------------------------------------------------------------------------
+class ControlCenterWindow:
+    def __init__(self, app):
+        self.app = app
+        self.window = Gtk.Window(title="Workstation ClamGuard — Centro de Control")
+        self.window.set_default_size(860, 620)
+        self.window.set_border_width(10)
+        self.window.connect("delete-event", self._on_delete)
+
+        icon_path = compute_icon_path(app.paths.icons_dir, "active", "color")
+        if os.path.isfile(icon_path):
+            try:
+                self.window.set_icon_from_file(icon_path)
+            except Exception:
+                pass
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.connect("switch-page", self._on_switch_page)
+        self.window.add(self.notebook)
+        self._pulse_bars = []
+        self._pulse_timer_id = 0
+        self._updating_light_par_ui = False
+
+        self._build_tab_status()
+        self._build_tab_quarantine()
+        self._build_tab_whitelist()
+        self._build_tab_paths_exclusions()
+        self._build_tab_history_prefs()
+
+    def _on_switch_page(self, _notebook, _page, page_num):
+        if page_num == 1:
+            self.reload_quarantine()
+
+    def _on_delete(self, widget, _event):
+        try:
+            self.app.paths.cc_open_flag.unlink()
+        except OSError:
+            pass
+        if self.app.standalone_window:
+            Gtk.main_quit()
+            return False
+        widget.hide()
+        return True
+
+    def present_window(self):
+        try:
+            self.app.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
+            self.app.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+        self.window.show_all()
+        self.update_from_snapshot(self.app.current_snapshot)
+        self.reload_quarantine()
+        self.reload_whitelist()
+        self.reload_paths_exclusions()
+        self.reload_history()
+        self.window.present()
+
+    # -- Pestaña 1: Estado y Actividad --
+    def _build_tab_status(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vbox.set_border_width(12)
+
+        # Cabecera con escudo 48px
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.img_shield = Gtk.Image()
+        header.pack_start(self.img_shield, False, False, 0)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.lbl_state_title = Gtk.Label()
+        self.lbl_state_title.set_xalign(0.0)
+        self.lbl_state_sub = Gtk.Label()
+        self.lbl_state_sub.set_xalign(0.0)
+        self.lbl_state_sub.set_line_wrap(True)
+        title_box.pack_start(self.lbl_state_title, False, False, 0)
+        title_box.pack_start(self.lbl_state_sub, False, False, 0)
+        header.pack_start(title_box, True, True, 0)
+
+        hdr_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.btn_ack_threat = Gtk.Button(label="Marcar alerta revisada")
+        self.btn_ack_threat.set_no_show_all(True)
+        self.btn_ack_threat.connect("clicked", lambda *_: self.app.ack_threat())
+        btn_upd_app = Gtk.Button(label="Actualizar suite…")
+        btn_upd_app.set_tooltip_text("Comprobar e instalar actualizaciones de Workstation-ClamGuard desde GitHub")
+        btn_upd_app.connect("clicked", lambda *_: self.app.check_and_prompt_update(parent=self.window))
+        btn_about = Gtk.Button(label="Acerca de…")
+        btn_about.set_tooltip_text("Versión, licencia GPL-2.0-or-later, créditos y aviso de marcas")
+        btn_about.connect("clicked", lambda *_: self.app.show_about_dialog(parent=self.window))
+        hdr_actions.pack_start(self.btn_ack_threat, False, False, 0)
+        hdr_actions.pack_start(btn_upd_app, False, False, 0)
+        hdr_actions.pack_start(btn_about, False, False, 0)
+        header.pack_end(hdr_actions, False, False, 0)
+        vbox.pack_start(header, False, False, 0)
+
+        # Banner de pausa
+        self.pause_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pause_box.set_no_show_all(True)
+        self.lbl_pause_banner = Gtk.Label()
+        self.lbl_pause_banner.set_xalign(0.0)
+        self.btn_resume_all = Gtk.Button(label="▶ Reanudar todo")
+        self.btn_resume_all.connect("clicked", lambda *_: self.app.run_ops_action("pause-resume", "all", label="Reanudando protección…"))
+        self.pause_box.pack_start(self.lbl_pause_banner, True, True, 0)
+        self.pause_box.pack_end(self.btn_resume_all, False, False, 0)
+        vbox.pack_start(self.pause_box, False, False, 0)
+
+        # Panel dinámico de Actividad en Vivo (tarjetas multi-tarea con ⏸/▶ y ⏹)
+        act_frame = Gtk.Frame(label="Actividad en Vivo y Tareas")
+        act_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        act_box.set_border_width(10)
+
+        self.jobs_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        self.progress_bar.set_text("En reposo (0% CPU)")
+        self.jobs_vbox.pack_start(self.progress_bar, False, False, 0)
+        act_box.pack_start(self.jobs_vbox, False, False, 0)
+
+        # Fila 1: 4 opciones de análisis a pedido (Nivel 1 sin contraseña)
+        scan_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.btn_scan_file = Gtk.Button(label="Escanear archivo…")
+        self.btn_scan_file.connect("clicked", lambda *_: self.app.prompt_scan_path(folder=False, parent=self.window))
+        self.btn_scan_folder = Gtk.Button(label="Escanear carpeta…")
+        self.btn_scan_folder.connect("clicked", lambda *_: self.app.prompt_scan_path(folder=True, parent=self.window))
+        self.btn_scan_device = Gtk.Button(label="Escanear dispositivo…")
+        self.btn_scan_device.connect("clicked", lambda *_: self.app.prompt_scan_device(parent=self.window))
+        self.btn_scan_system = Gtk.Button(label="Escanear sistema (/)…")
+        self.btn_scan_system.connect("clicked", lambda *_: self.app.prompt_scan_system(parent=self.window))
+        for b in (self.btn_scan_file, self.btn_scan_folder, self.btn_scan_device, self.btn_scan_system):
+            scan_btns.pack_start(b, False, False, 0)
+        act_box.pack_start(scan_btns, False, False, 0)
+
+        # Fila 2: Firmas, Fangfrisch, Autoprueba EICAR y switch de paralelismo en perfil ligero
+        ops_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.btn_update_sigs = Gtk.Button(label="Actualizar firmas")
+        self.btn_update_sigs.connect("clicked", lambda *_: self.app.run_ops_action("signatures-update", label="Actualizando firmas ClamAV…"))
+        self.btn_sync_ff = Gtk.Button(label="Sincronizar Fangfrisch")
+        self.btn_sync_ff.connect("clicked", lambda *_: self.app.run_ops_action("fangfrisch-sync", label="Sincronizando Fangfrisch…"))
+        self.btn_self_test = Gtk.Button(label="Autoprueba EICAR")
+        self.btn_self_test.connect("clicked", lambda *_: self.app.run_ops_action("self-test", label="Autoprueba EICAR…"))
+        self.chk_light_parallel = Gtk.CheckButton(label="Permitir paralelo en perfil ligero (máx. 2)")
+        self.chk_light_parallel.connect("toggled", self._on_toggle_light_parallel)
+        for b in (self.btn_update_sigs, self.btn_sync_ff, self.btn_self_test, self.chk_light_parallel):
+            ops_btns.pack_start(b, False, False, 0)
+        act_box.pack_start(ops_btns, False, False, 0)
+
+        act_frame.add(act_box)
+        vbox.pack_start(act_frame, False, False, 0)
+
+        # Controles de Perfil, Rol y Pausa Multinivel
+        ctrl_frame = Gtk.Frame(label="Controles Administrativos (Polkit)")
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        grid.set_border_width(10)
+
+        # Perfil
+        grid.attach(Gtk.Label(label="Perfil de motor:", xalign=0.0), 0, 0, 1, 1)
+        self.cmb_profile = Gtk.ComboBoxText()
+        for pid, plbl in (("ligero", "Ligero (bajo consumo)"), ("realtime", "Tiempo Real (clamd + clamonacc)"), ("auto", "Automático por hardware")):
+            self.cmb_profile.append(pid, plbl)
+        self.cmb_profile.set_active_id("ligero")
+        btn_apply_prof = Gtk.Button(label="Aplicar perfil")
+        btn_apply_prof.connect("clicked", self._on_apply_profile)
+        grid.attach(self.cmb_profile, 1, 0, 2, 1)
+        grid.attach(btn_apply_prof, 3, 0, 1, 1)
+
+        # Rol
+        grid.attach(Gtk.Label(label="Rol de estación:", xalign=0.0), 0, 1, 1, 1)
+        self.cmb_role = Gtk.ComboBoxText()
+        for rid, rlbl in (("dev", "Desarrollador (dev)"), ("office", "Oficina (office)"), ("strict", "Estricto (strict)")):
+            self.cmb_role.append(rid, rlbl)
+        self.cmb_role.set_active_id("dev")
+        btn_apply_role = Gtk.Button(label="Aplicar rol")
+        btn_apply_role.connect("clicked", lambda *_: self.app.run_admin_action("role-apply", self.cmb_role.get_active_id() or "dev"))
+        grid.attach(self.cmb_role, 1, 1, 2, 1)
+        grid.attach(btn_apply_role, 3, 1, 1, 1)
+
+        # Pausa granular
+        grid.attach(Gtk.Label(label="Pausar protección:", xalign=0.0), 0, 2, 1, 1)
+        self.cmb_pause_scope = Gtk.ComboBoxText()
+        for sc, slbl in PAUSE_SCOPES:
+            self.cmb_pause_scope.append(sc, slbl)
+        self.cmb_pause_scope.set_active_id("all")
+
+        self.cmb_pause_dur = Gtk.ComboBoxText()
+        for du, dlbl in PAUSE_DURATIONS:
+            self.cmb_pause_dur.append(du, dlbl)
+        self.cmb_pause_dur.set_active_id("15m")
+
+        btn_apply_pause = Gtk.Button(label="Pausar")
+        btn_apply_pause.connect("clicked", self._on_apply_pause)
+        grid.attach(self.cmb_pause_scope, 1, 2, 1, 1)
+        grid.attach(self.cmb_pause_dur, 2, 2, 1, 1)
+        grid.attach(btn_apply_pause, 3, 2, 1, 1)
+
+        ctrl_frame.add(grid)
+        vbox.pack_start(ctrl_frame, False, False, 0)
+
+        self.notebook.append_page(vbox, Gtk.Label(label="Estado y Actividad"))
+
+    def _on_apply_profile(self, _btn):
+        target = self.cmb_profile.get_active_id() or "ligero"
+        self.app.request_profile_apply(target, parent=self.window)
+
+    def _on_apply_pause(self, _btn):
+        scope = self.cmb_pause_scope.get_active_id() or "all"
+        dur = self.cmb_pause_dur.get_active_id() or "15m"
+        self.app.request_pause_set(scope, dur, parent=self.window)
+
+    def _on_toggle_light_parallel(self, chk):
+        if self._updating_light_par_ui:
+            return
+        want = chk.get_active()
+        if want and self.app.current_snapshot.get("ram_warning_required"):
+            ram_gib = self.app.current_snapshot.get("hardware", {}).get("ram_gib", "?")
+            ok = self.app.confirm_dialog(
+                "Paralelismo en perfil ligero (< 16 GiB RAM)",
+                f"Este equipo cuenta con ~{ram_gib} GiB de RAM. Ejecutar 2 instancias de clamscan "
+                "en paralelo puede consumir ~2.4 GiB de RAM temporales.\n\n"
+                "¿Deseas habilitar la ejecución en paralelo (máx. 2) en perfil ligero?",
+                parent=self.window,
+            )
+            if not ok:
+                self._updating_light_par_ui = True
+                chk.set_active(False)
+                self._updating_light_par_ui = False
+                return
+        try:
+            save_user_prefs(self.app.paths, {"CG_USER_LIGHT_PARALLEL": "true" if want else "false"})
+            self.app.refresh_ui(refresh_status=False)
+        except Exception as exc:
+            self.app.show_error("Error guardando preferencia", str(exc), parent=self.window)
+
+    # -- Pestaña 2: Cuarentena --
+    def _build_tab_quarantine(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_border_width(10)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_load = Gtk.Button(label="Actualizar mi cuarentena")
+        btn_load.connect("clicked", lambda *_: self.reload_quarantine())
+        self.lbl_quar_status = Gtk.Label(label="Cargando tus archivos aislados…")
+        self.lbl_quar_status.set_xalign(0.0)
+        top.pack_start(btn_load, False, False, 0)
+        top.pack_start(self.lbl_quar_status, True, True, 0)
+        vbox.pack_start(top, False, False, 0)
+
+        self.quar_store = Gtk.ListStore(str, str, str, str, str, str, str)
+        self.quar_tree = Gtk.TreeView(model=self.quar_store)
+        for idx, col_title in enumerate(("QID", "Fecha UTC", "Propietario", "Origen", "Estado", "Amenaza", "Ruta Original")):
+            rend = Gtk.CellRendererText()
+            rend.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE if idx == 6 else Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(col_title, rend, text=idx)
+            col.set_resizable(True)
+            col.set_expand(idx == 6)
+            self.quar_tree.append_column(col)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw.add(self.quar_tree)
+        vbox.pack_start(sw, True, True, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_restore = Gtk.Button(label="Restaurar")
+        btn_restore.connect("clicked", self._on_quar_restore)
+        btn_verify = Gtk.Button(label="Verificar integridad SHA-256")
+        btn_verify.connect("clicked", self._on_quar_verify)
+        btn_trust = Gtk.Button(label="Confiar falso positivo (SHA-256 .fp)")
+        btn_trust.connect("clicked", self._on_quar_trust)
+        btn_del = Gtk.Button(label="Eliminar definitivamente")
+        btn_del.connect("clicked", self._on_quar_delete)
+        for b in (btn_restore, btn_verify, btn_trust, btn_del):
+            btns.pack_start(b, False, False, 0)
+        vbox.pack_start(btns, False, False, 0)
+
+        self.notebook.append_page(vbox, Gtk.Label(label="Cuarentena"))
+
+    def _selected_qid(self):
+        sel = self.quar_tree.get_selection()
+        model, treeiter = sel.get_selected()
+        if treeiter is None:
+            return None
+        return model[treeiter][0]
+
+    def reload_quarantine(self):
+        self.lbl_quar_status.set_text("Consultando cuarentena…")
+
+        def _done(rc, out, err):
+            self.quar_store.clear()
+            if rc in (126, 127):
+                self.lbl_quar_status.set_text("Autenticación cancelada.")
+                return
+            if rc != 0:
+                self.lbl_quar_status.set_text(f"Error consultando cuarentena (rc={rc}).")
+                return
+            count = 0
+            for line in out.splitlines():
+                if not line.startswith("Q-"):
+                    continue
+                parts = line.split(None, 6)
+                if len(parts) < 7:
+                    parts.extend([""] * (7 - len(parts)))
+                self.quar_store.append(parts[:7])
+                count += 1
+            self.lbl_quar_status.set_text(f"{count} registro(s) encontrado(s).")
+
+        cmd = build_ops_command(self.app.paths, "quarantine-list")
+        run_async_command(cmd, on_done=_done)
+
+    def _on_quar_restore(self, _btn):
+        qid = self._selected_qid()
+        if not qid:
+            return
+        self.lbl_quar_status.set_text(f"Restaurando {qid}…")
+
+        def _done(rc, out, err):
+            if rc == 0:
+                self.reload_quarantine()
+            else:
+                self.lbl_quar_status.set_text(f"Error restaurando {qid} (rc={rc}).")
+
+        cmd = build_ops_command(self.app.paths, "quarantine-restore", qid)
+        run_async_command(cmd, on_done=_done)
+
+    def _on_quar_verify(self, _btn):
+        qid = self._selected_qid()
+        if qid:
+            self.lbl_quar_status.set_text(f"Verificando SHA-256 de {qid}…")
+            cmd = build_ops_command(self.app.paths, "quarantine-verify", qid)
+        else:
+            self.lbl_quar_status.set_text("Verificando integridad SHA-256 de mi cuarentena…")
+            cmd = build_ops_command(self.app.paths, "quarantine-verify")
+
+        def _done(rc, out, err):
+            if rc == 0:
+                lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+                msg = lines[-1] if lines else "Integridad SHA-256 verificada correctamente."
+                self.lbl_quar_status.set_text(msg)
+            elif rc in (126, 127):
+                self.lbl_quar_status.set_text("Verificación denegada o cancelada.")
+            else:
+                self.lbl_quar_status.set_text(f"Integridad SHA-256 falló (rc={rc}).")
+
+        run_async_command(cmd, on_done=_done)
+
+    def _on_quar_trust(self, _btn):
+        qid = self._selected_qid()
+        if not qid:
+            return
+        if not self.app.confirm_dialog(
+            "Confiar falso positivo (SHA-256 .fp)",
+            f"¿Restaurar {qid} y añadir su huella exacta SHA-256 + tamaño a la lista blanca nativa (.fp)?\n\n"
+            "Si el archivo cambia un solo byte en el futuro, volverá a detectarse y aislarse automáticamente.",
+            parent=self.window,
+        ):
+            return
+        self.app.run_admin_action(
+            "whitelist-trust-qid",
+            qid,
+            on_success=lambda: (self.reload_quarantine(), self.reload_whitelist()),
+        )
+
+    def _on_quar_delete(self, _btn):
+        qid = self._selected_qid()
+        if not qid:
+            return
+        if not self.app.confirm_dialog(
+            "Eliminar de cuarentena",
+            f"¿Eliminar definitivamente el archivo aislado {qid}? Esta acción no se puede deshacer.",
+            parent=self.window,
+        ):
+            return
+        self.lbl_quar_status.set_text(f"Eliminando {qid}…")
+
+        def _done(rc, out, err):
+            if rc == 0:
+                self.reload_quarantine()
+            else:
+                self.lbl_quar_status.set_text(f"Error eliminando {qid} (rc={rc}).")
+
+        cmd = build_ops_command(self.app.paths, "quarantine-delete", qid)
+        run_async_command(cmd, on_done=_done)
+
+    # -- Pestaña 3: Lista Blanca (.fp) --
+    def _build_tab_whitelist(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_border_width(10)
+
+        self.wl_store = Gtk.ListStore(str, str, str, str, str)
+        self.wl_tree = Gtk.TreeView(model=self.wl_store)
+        for idx, title in enumerate(("SHA-256", "Tamaño (B)", "Fecha UTC", "Etiqueta", "QID Origen")):
+            rend = Gtk.CellRendererText()
+            rend.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE if idx == 0 else Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(title, rend, text=idx)
+            col.set_resizable(True)
+            col.set_expand(idx == 0)
+            self.wl_tree.append_column(col)
+
+        sw = Gtk.ScrolledWindow()
+        sw.add(self.wl_tree)
+        vbox.pack_start(sw, True, True, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_refresh = Gtk.Button(label="Actualizar lista")
+        btn_refresh.connect("clicked", lambda *_: self.reload_whitelist())
+        btn_revoke = Gtk.Button(label="Revocar SHA-256 seleccionado")
+        btn_revoke.connect("clicked", self._on_wl_revoke)
+        btns.pack_start(btn_refresh, False, False, 0)
+        btns.pack_start(btn_revoke, False, False, 0)
+        vbox.pack_start(btns, False, False, 0)
+
+        self.notebook.append_page(vbox, Gtk.Label(label="Lista Blanca (.fp)"))
+
+    def reload_whitelist(self):
+        self.wl_store.clear()
+        for row in read_whitelist_rows(self.app.paths):
+            self.wl_store.append(
+                [row["sha256"], row["size_bytes"], row["added_iso"], row["label"], row["orig_qid"]]
+            )
+
+    def _on_wl_revoke(self, _btn):
+        sel = self.wl_tree.get_selection()
+        model, treeiter = sel.get_selected()
+        if treeiter is None:
+            return
+        sha = model[treeiter][0]
+        self.app.run_admin_action("whitelist-remove", sha, on_success=self.reload_whitelist)
+
+    # -- Pestaña 4: Rutas y Exclusiones (ADR-008 / Fase 009) --
+    def _build_tab_paths_exclusions(self):
+        outer_sw = Gtk.ScrolledWindow()
+        outer_sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vbox.set_border_width(10)
+        outer_sw.add(vbox)
+
+        # Aviso ámbar si Descargas está excluida
+        self.dl_warn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dl_warn_box.set_no_show_all(True)
+        self.lbl_dl_warn = Gtk.Label()
+        self.lbl_dl_warn.set_xalign(0.0)
+        self.lbl_dl_warn.set_line_wrap(True)
+        self.lbl_dl_warn.set_markup(
+            "<b>⚠ Advertencia de seguridad:</b> una exclusión activa cubre una carpeta Descargas/Downloads de usuario."
+        )
+        self.dl_warn_box.pack_start(self.lbl_dl_warn, True, True, 0)
+        vbox.pack_start(self.dl_warn_box, False, False, 0)
+
+        # Panel 1: Rutas Vigiladas (Real-Time + Programadas)
+        paths_frame = Gtk.Frame(label="Rutas Vigiladas (Tiempo Real y Escaneos Programados)")
+        p_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        p_box.set_border_width(8)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_row.pack_start(Gtk.Label(label="Preset Real-Time:"), False, False, 0)
+        self.cmb_rt_preset = Gtk.ComboBoxText()
+        for pk, pl in (
+            ("ingress", "Focalizado — Ingreso (Descargas + /tmp + /media)"),
+            ("full", "Completo (/home + /tmp + /media)"),
+            ("custom", "Personalizado"),
+        ):
+            self.cmb_rt_preset.append(pk, pl)
+        self.cmb_rt_preset.set_active_id("ingress")
+        btn_rt_preset = Gtk.Button(label="Aplicar preset")
+        btn_rt_preset.connect("clicked", self._on_apply_rt_preset)
+        top_row.pack_start(self.cmb_rt_preset, True, True, 0)
+        top_row.pack_start(btn_rt_preset, False, False, 0)
+
+        top_row.pack_start(Gtk.Label(label="Máx. On-Access (MiB):"), False, False, 4)
+        self.spn_onaccess_mb = Gtk.SpinButton.new_with_range(1, 2000, 5)
+        self.spn_onaccess_mb.set_value(50)
+        btn_max_mb = Gtk.Button(label="Guardar MiB")
+        btn_max_mb.connect("clicked", self._on_apply_onaccess_mb)
+        top_row.pack_start(self.spn_onaccess_mb, False, False, 0)
+        top_row.pack_start(btn_max_mb, False, False, 0)
+        p_box.pack_start(top_row, False, False, 0)
+
+        dual_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        dual_box.set_homogeneous(True)
+
+        # Columna izquierda: Real-Time
+        rt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.rt_store = Gtk.ListStore(str)
+        self.rt_tree = Gtk.TreeView(model=self.rt_store)
+        self.rt_tree.append_column(Gtk.TreeViewColumn("Carpetas Tiempo Real (clamonacc)", Gtk.CellRendererText(), text=0))
+        rt_sw = Gtk.ScrolledWindow()
+        rt_sw.set_min_content_height(110)
+        rt_sw.add(self.rt_tree)
+        rt_col.pack_start(rt_sw, True, True, 0)
+        rt_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_rt_add = Gtk.Button(label="Añadir carpeta RT…")
+        btn_rt_add.connect("clicked", lambda *_: self._prompt_add_dir("rt-add"))
+        btn_rt_rem = Gtk.Button(label="Quitar seleccionada")
+        btn_rt_rem.connect("clicked", lambda *_: self._remove_selected_dir(self.rt_tree, "rt-remove"))
+        rt_btns.pack_start(btn_rt_add, False, False, 0)
+        rt_btns.pack_start(btn_rt_rem, False, False, 0)
+        rt_col.pack_start(rt_btns, False, False, 0)
+
+        # Columna derecha: Escaneos Programados
+        sc_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.sched_store = Gtk.ListStore(str)
+        self.sched_tree = Gtk.TreeView(model=self.sched_store)
+        self.sched_tree.append_column(Gtk.TreeViewColumn("Raíces Escaneos Programados", Gtk.CellRendererText(), text=0))
+        sc_sw = Gtk.ScrolledWindow()
+        sc_sw.set_min_content_height(110)
+        sc_sw.add(self.sched_tree)
+        sc_col.pack_start(sc_sw, True, True, 0)
+        sc_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_sc_add = Gtk.Button(label="Añadir raíz…")
+        btn_sc_add.connect("clicked", lambda *_: self._prompt_add_dir("sched-add"))
+        btn_sc_rem = Gtk.Button(label="Quitar raíz")
+        btn_sc_rem.connect("clicked", lambda *_: self._remove_selected_dir(self.sched_tree, "sched-remove"))
+        sc_btns.pack_start(btn_sc_add, False, False, 0)
+        sc_btns.pack_start(btn_sc_rem, False, False, 0)
+        sc_col.pack_start(sc_btns, False, False, 0)
+
+        dual_box.pack_start(rt_col, True, True, 0)
+        dual_box.pack_start(sc_col, True, True, 0)
+        p_box.pack_start(dual_box, False, False, 0)
+        paths_frame.add(p_box)
+        vbox.pack_start(paths_frame, False, False, 0)
+
+        # Panel 2: Exclusiones Personalizadas Persistentes + Vista de Rol
+        excl_frame = Gtk.Frame(label="Exclusiones Personalizadas Persistentes (independientes del Rol)")
+        e_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        e_box.set_border_width(8)
+
+        self.excl_store = Gtk.ListStore(bool, str, str, str, str, str)
+        self.excl_tree = Gtk.TreeView(model=self.excl_store)
+
+        toggle_rend = Gtk.CellRendererToggle()
+        toggle_rend.connect("toggled", self._on_excl_toggled)
+        self.excl_tree.append_column(Gtk.TreeViewColumn("Activa", toggle_rend, active=0))
+
+        for idx, title in enumerate(("ID", "Alcance", "Tipo", "Ruta o Comodín", "Etiqueta"), start=1):
+            rend = Gtk.CellRendererText()
+            rend.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(title, rend, text=idx)
+            col.set_resizable(True)
+            col.set_expand(idx == 4)
+            self.excl_tree.append_column(col)
+
+        e_sw = Gtk.ScrolledWindow()
+        e_sw.set_min_content_height(130)
+        e_sw.add(self.excl_tree)
+        e_box.pack_start(e_sw, True, True, 0)
+
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.ent_excl_pattern = Gtk.Entry()
+        self.ent_excl_pattern.set_placeholder_text("Ruta (/home/usuario/VMs) o comodín (*.iso, */build/*)")
+        btn_pick_dir = Gtk.Button(label="Carpeta…")
+        btn_pick_dir.connect("clicked", lambda *_: self._pick_into_entry(self.ent_excl_pattern, folder=True))
+        btn_pick_file = Gtk.Button(label="Archivo…")
+        btn_pick_file.connect("clicked", lambda *_: self._pick_into_entry(self.ent_excl_pattern, folder=False))
+
+        self.cmb_excl_scope = Gtk.ComboBoxText()
+        for sk, sl in (("all", "Todos"), ("realtime", "Tiempo Real"), ("scheduled", "Programados"), ("usb", "USB")):
+            self.cmb_excl_scope.append(sk, sl)
+        self.cmb_excl_scope.set_active_id("all")
+
+        self.ent_excl_label = Gtk.Entry()
+        self.ent_excl_label.set_placeholder_text("Etiqueta")
+        self.ent_excl_label.set_width_chars(12)
+
+        btn_excl_add = Gtk.Button(label="Añadir")
+        btn_excl_add.connect("clicked", self._on_excl_add)
+        btn_excl_del = Gtk.Button(label="Eliminar")
+        btn_excl_del.connect("clicked", self._on_excl_remove)
+        btn_excl_ref = Gtk.Button(label="Recargar")
+        btn_excl_ref.connect("clicked", lambda *_: self.reload_paths_exclusions())
+
+        add_row.pack_start(self.ent_excl_pattern, True, True, 0)
+        add_row.pack_start(btn_pick_dir, False, False, 0)
+        add_row.pack_start(btn_pick_file, False, False, 0)
+        add_row.pack_start(self.cmb_excl_scope, False, False, 0)
+        add_row.pack_start(self.ent_excl_label, False, False, 0)
+        add_row.pack_start(btn_excl_add, False, False, 0)
+        add_row.pack_start(btn_excl_del, False, False, 0)
+        add_row.pack_start(btn_excl_ref, False, False, 0)
+        e_box.pack_start(add_row, False, False, 0)
+
+        # Vista informativa de exclusiones heredadas del rol activo
+        role_exp = Gtk.Expander(label="Exclusiones heredadas del Rol activo (solo lectura)")
+        self.lbl_role_exclusions = Gtk.Label(label="(Cargando…)")
+        self.lbl_role_exclusions.set_xalign(0.0)
+        self.lbl_role_exclusions.set_line_wrap(True)
+        self.lbl_role_exclusions.set_selectable(True)
+        role_exp.add(self.lbl_role_exclusions)
+        e_box.pack_start(role_exp, False, False, 0)
+
+        excl_frame.add(e_box)
+        vbox.pack_start(excl_frame, False, False, 0)
+
+        # Panel 3: Verificador interactivo de rutas (Dry-Run por motor)
+        test_frame = Gtk.Frame(label="Verificador de Rutas (Dry-Run por Motor)")
+        t_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_box.set_border_width(8)
+        t_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.ent_test_path = Gtk.Entry()
+        self.ent_test_path.set_placeholder_text("Ej. /home/usuario/Descargas/imagen.iso")
+        btn_t_pick = Gtk.Button(label="Elegir…")
+        btn_t_pick.connect("clicked", lambda *_: self._pick_into_entry(self.ent_test_path, folder=False))
+        btn_t_run = Gtk.Button(label="Verificar ruta")
+        btn_t_run.connect("clicked", self._on_run_path_test)
+        t_row.pack_start(self.ent_test_path, True, True, 0)
+        t_row.pack_start(btn_t_pick, False, False, 0)
+        t_row.pack_start(btn_t_run, False, False, 0)
+        t_box.pack_start(t_row, False, False, 0)
+
+        self.lbl_test_result = Gtk.Label(label="Introduce una ruta y pulsa 'Verificar ruta' para ver qué motor la analizará o excluirá.")
+        self.lbl_test_result.set_xalign(0.0)
+        self.lbl_test_result.set_line_wrap(True)
+        t_box.pack_start(self.lbl_test_result, False, False, 0)
+        test_frame.add(t_box)
+        vbox.pack_start(test_frame, False, False, 0)
+
+        self.notebook.append_page(outer_sw, Gtk.Label(label="Rutas y Exclusiones"))
+
+    def reload_paths_exclusions(self):
+        pstat = fetch_paths_status(self.app.paths)
+        preset = pstat.get("realtime_preset", "ingress")
+        if preset in ("ingress", "full", "custom"):
+            self.cmb_rt_preset.set_active_id(preset)
+        self.spn_onaccess_mb.set_value(int(pstat.get("onaccess_max_file_mb", 50) or 50))
+        self.dl_warn_box.set_visible(bool(pstat.get("downloads_excluded_warning", False)))
+
+        self.rt_store.clear()
+        for d in pstat.get("realtime_watch_dirs", []):
+            self.rt_store.append([d])
+
+        self.sched_store.clear()
+        for d in pstat.get("scheduled_targets", []):
+            self.sched_store.append([d])
+
+        self.excl_store.clear()
+        for row in read_exclusions_rows(self.app.paths):
+            self.excl_store.append(
+                [row["enabled"], row["rule_id"], row["scope"], row["kind"], row["pattern"], row["label"]]
+            )
+
+        role_info = fetch_role_exclusions(self.app.paths)
+        rname = role_info.get("role", "office")
+        rpats = role_info.get("patterns", [])
+        if rpats:
+            self.lbl_role_exclusions.set_text(f"Rol '{rname}': " + "  |  ".join(rpats))
+        else:
+            self.lbl_role_exclusions.set_text(f"Rol '{rname}': (sin exclusiones de caché — política estricta)")
+
+    def _run_paths_admin_cmd(self, cmd: list):
+        def _done(rc, _out, err):
+            self.app.refresh_ui(refresh_status=True)
+            self.reload_paths_exclusions()
+            if rc not in (0, 126, 127):
+                self.app.show_error("Error aplicando cambio de rutas/exclusiones", err.strip() or f"Código {rc}", parent=self.window)
+
+        run_async_command(cmd, on_done=_done)
+
+    def _on_apply_rt_preset(self, _btn):
+        preset = self.cmb_rt_preset.get_active_id() or "ingress"
+        self._run_paths_admin_cmd(build_paths_rt_preset_cmd(self.app.paths, preset))
+
+    def _on_apply_onaccess_mb(self, _btn):
+        mb = int(self.spn_onaccess_mb.get_value_as_int())
+        self._run_paths_admin_cmd(build_paths_max_mb_cmd(self.app.paths, mb))
+
+    def _prompt_add_dir(self, action: str):
+        dlg = Gtk.FileChooserDialog(
+            title="Seleccionar carpeta",
+            parent=self.window,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Añadir", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        target = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if target:
+            self._run_paths_admin_cmd(build_paths_dir_cmd(self.app.paths, action, target))
+
+    def _remove_selected_dir(self, treeview, action: str):
+        sel = treeview.get_selection()
+        model, treeiter = sel.get_selected()
+        if treeiter is None:
+            return
+        target = model[treeiter][0]
+        self._run_paths_admin_cmd(build_paths_dir_cmd(self.app.paths, action, target))
+
+    def _pick_into_entry(self, entry, folder: bool):
+        action = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
+        dlg = Gtk.FileChooserDialog(title="Seleccionar ruta", parent=self.window, action=action)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Seleccionar", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        target = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if target:
+            entry.set_text(target)
+
+    def _on_excl_toggled(self, _renderer, path_str):
+        row = self.excl_store[path_str]
+        new_state = not bool(row[0])
+        rule_id = row[1]
+        self._run_paths_admin_cmd(build_exclusion_toggle_cmd(self.app.paths, rule_id, new_state))
+
+    def _on_excl_add(self, _btn):
+        pat = self.ent_excl_pattern.get_text().strip()
+        if not pat:
+            return
+        scope = self.cmb_excl_scope.get_active_id() or "all"
+        lbl = self.ent_excl_label.get_text().strip() or "Personalizada"
+        self.ent_excl_pattern.set_text("")
+        self.ent_excl_label.set_text("")
+        self._run_paths_admin_cmd(build_exclusion_add_cmd(self.app.paths, scope, pat, lbl))
+
+    def _on_excl_remove(self, _btn):
+        sel = self.excl_tree.get_selection()
+        model, treeiter = sel.get_selected()
+        if treeiter is None:
+            return
+        rule_id = model[treeiter][1]
+        self._run_paths_admin_cmd(build_exclusion_remove_cmd(self.app.paths, rule_id))
+
+    def _on_run_path_test(self, _btn):
+        candidate = self.ent_test_path.get_text().strip()
+        if not candidate:
+            return
+        res = run_path_test_query(self.app.paths, candidate)
+        if "error" in res:
+            self.lbl_test_result.set_text(res["error"])
+            return
+        rt = res.get("realtime", {})
+        sc = res.get("scheduled", {})
+        ub = res.get("usb", {})
+        mf = res.get("manual_folder", {})
+        lines = [
+            f"Ruta evaluada: {res.get('path', candidate)}",
+            f"• Tiempo Real: {rt.get('verdict')} (base={rt.get('watched_by') or 'ninguna'} | regla={rt.get('matched_rule') or 'ninguna'})",
+            f"• Programado:  {sc.get('verdict')} (base={sc.get('covered_by') or 'ninguna'} | regla={sc.get('matched_rule') or 'ninguna'})",
+            f"• Guardián USB: {ub.get('verdict')} (regla={ub.get('matched_rule') or 'ninguna'})",
+            f"• Carpeta manual: {mf.get('verdict')} (regla={mf.get('matched_rule') or 'ninguna'}) | Archivo puntual: always_scan",
+        ]
+        self.lbl_test_result.set_text("\n".join(lines))
+
+    # -- Pestaña 5: Historial y Preferencias --
+    def _build_tab_history_prefs(self):
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vbox.set_border_width(10)
+
+        self.hist_store = Gtk.ListStore(str, str, str, str, str, str, str, str)
+        self.hist_tree = Gtk.TreeView(model=self.hist_store)
+        for idx, title in enumerate(("Fecha UTC", "Tipo", "UID", "Ámbito", "Archivos", "Amenazas", "Duración (s)", "Resultado")):
+            rend = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(title, rend, text=idx)
+            col.set_resizable(True)
+            col.set_expand(idx == 3)
+            self.hist_tree.append_column(col)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_min_content_height(220)
+        sw.add(self.hist_tree)
+        vbox.pack_start(sw, True, True, 0)
+
+        # Preferencias locales de usuario (~/.config/clamguard/user.conf)
+        pref_frame = Gtk.Frame(label="Preferencias de Bandeja y Notificaciones (usuario actual)")
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        grid.set_border_width(10)
+
+        grid.attach(Gtk.Label(label="Visibilidad del icono:", xalign=0.0), 0, 0, 1, 1)
+        self.cmb_tray_mode = Gtk.ComboBoxText()
+        for k, v in (("always", "Siempre visible"), ("activity-only", "Solo con actividad / alerta"), ("disabled", "Desactivado")):
+            self.cmb_tray_mode.append(k, v)
+        grid.attach(self.cmb_tray_mode, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Estilo de escudos:", xalign=0.0), 0, 1, 1, 1)
+        self.cmb_icon_style = Gtk.ComboBoxText()
+        for k, v in (("color", "Color semántico"), ("symbolic", "Simbólico monocromo")):
+            self.cmb_icon_style.append(k, v)
+        grid.attach(self.cmb_icon_style, 1, 1, 1, 1)
+
+        grid.attach(Gtk.Label(label="Notificaciones:", xalign=0.0), 0, 2, 1, 1)
+        self.cmb_notify_level = Gtk.ComboBoxText()
+        for k, v in (("all", "Todas"), ("threats-only", "No molestar (solo amenazas)"), ("silent", "Silencioso")):
+            self.cmb_notify_level.append(k, v)
+        grid.attach(self.cmb_notify_level, 1, 2, 1, 1)
+
+        btn_save_prefs = Gtk.Button(label="Guardar preferencias")
+        btn_save_prefs.connect("clicked", self._on_save_prefs)
+        grid.attach(btn_save_prefs, 2, 2, 1, 1)
+
+        pref_frame.add(grid)
+        vbox.pack_start(pref_frame, False, False, 0)
+
+        self.notebook.append_page(vbox, Gtk.Label(label="Historial y Preferencias"))
+
+    def reload_history(self):
+        self.hist_store.clear()
+        for r in read_history_rows(self.app.paths, limit=50):
+            self.hist_store.append(
+                [
+                    r["timestamp"],
+                    r["event_type"],
+                    r["owner_uid"],
+                    r["public_scope"],
+                    r["files_scanned"],
+                    r["threats_found"],
+                    r["duration_sec"],
+                    r["result"],
+                ]
+            )
+
+    def _on_save_prefs(self, _btn):
+        updates = {
+            "CG_USER_TRAY_MODE": self.cmb_tray_mode.get_active_id() or "always",
+            "CG_USER_TRAY_ICON_STYLE": self.cmb_icon_style.get_active_id() or "color",
+            "CG_USER_NOTIFY_LEVEL": self.cmb_notify_level.get_active_id() or "all",
+        }
+        try:
+            save_user_prefs(self.app.paths, updates)
+            self.app.refresh_ui(refresh_status=False)
+        except Exception as exc:
+            self.app.show_error("No se pudieron guardar las preferencias", str(exc), parent=self.window)
+
+    def update_from_snapshot(self, snap: dict):
+        state = snap["shield_state"]
+        icon_path = snap["icon_path"]
+        if os.path.isfile(icon_path):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_size(icon_path, 48, 48)
+                self.img_shield.set_from_pixbuf(pb)
+            except Exception:
+                pass
+
+        self.lbl_state_title.set_markup(
+            f"<b><big>{GLib.markup_escape_text(STATE_LABELS_ES.get(state, state))}</big></b>"
+        )
+        prof = snap.get("profile", {}).get("effective", "desconocido")
+        role = snap.get("role", {}).get("active", "desconocido")
+        sigs = snap.get("signatures", {})
+        age_txt = f"hace {sigs.get('age_hours')}h" if sigs.get("age_hours", -1) >= 0 else "sin bases"
+        self.lbl_state_sub.set_text(
+            f"Perfil activo: {prof}   |   Rol: {role}   |   Firmas: {age_txt} (límite {sigs.get('max_age_hours', 72)}h)"
+        )
+        self.btn_ack_threat.set_visible(state == "threat")
+
+        # Banner pausa
+        pause = snap.get("pause", {})
+        if pause.get("active"):
+            rem = int(pause.get("remaining_sec", 0))
+            rem_txt = f" (~{max(1, (rem + 59) // 60)} min)" if rem > 0 else f" ({pause.get('mode')})"
+            self.lbl_pause_banner.set_markup(
+                f"<b>⚠ Pausa activa:</b> {GLib.markup_escape_text(pause.get('scopes', 'all'))}{GLib.markup_escape_text(rem_txt)}"
+            )
+            self.pause_box.set_visible(True)
+        else:
+            self.pause_box.set_visible(False)
+
+        # Tarjetas dinámicas de actividad multi-tarea
+        for child in self.jobs_vbox.get_children():
+            self.jobs_vbox.remove(child)
+        self._pulse_bars = []
+
+        jobs = snap.get("jobs", [])
+        if jobs:
+            for jb in jobs:
+                row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                pb = Gtk.ProgressBar()
+                pb.set_show_text(True)
+
+                jstate = jb.get("state", "scanning")
+                cur = int(jb.get("current", 0))
+                tot = int(jb.get("total", 0))
+                phase = jb.get("phase") or jstate
+                target = (
+                    jb.get("private_target")
+                    if jb.get("owner_uid") == os.getuid() and jb.get("private_target")
+                    else jb.get("public_scope")
+                ) or jb.get("scan_type", "tarea")
+
+                if jstate == "completed":
+                    pb.set_fraction(1.0)
+                    res_lbl = jb.get("result", "clean")
+                    pb.set_text(f"100% — Completado ({res_lbl}) — {target}")
+                elif tot > 0:
+                    frac = min(1.0, max(0.0, cur / float(tot)))
+                    pb.set_fraction(frac)
+                    pb.set_text(f"[{phase}] {cur}/{tot} ({int(frac * 100)}%) — {target}")
+                else:
+                    pb.pulse()
+                    pb.set_text(f"[{phase}] — {target}")
+                    if jstate not in ("scan_paused", "queued", "awaiting_decision"):
+                        self._pulse_bars.append(pb)
+
+                row_box.pack_start(pb, True, True, 0)
+
+                if jstate == "scanning" and jb.get("job_id"):
+                    btn_p = Gtk.Button(label="⏸ Pausar")
+                    btn_p.connect("clicked", lambda _w, j=jb: self.app.control_job("pause", j))
+                    row_box.pack_start(btn_p, False, False, 0)
+                elif jstate == "scan_paused" and jb.get("job_id"):
+                    btn_r = Gtk.Button(label="▶ Reanudar")
+                    btn_r.connect("clicked", lambda _w, j=jb: self.app.control_job("resume", j))
+                    row_box.pack_start(btn_r, False, False, 0)
+
+                if jstate != "completed":
+                    btn_c = Gtk.Button(label="⏹ Cancelar")
+                    btn_c.connect("clicked", lambda _w, j=jb: self.app.control_job("cancel", j))
+                    row_box.pack_start(btn_c, False, False, 0)
+
+                self.jobs_vbox.pack_start(row_box, False, False, 0)
+        else:
+            idle_pb = Gtk.ProgressBar()
+            idle_pb.set_show_text(True)
+            idle_pb.set_fraction(0.0)
+            idle_pb.set_text("En reposo (0% CPU)")
+            self.jobs_vbox.pack_start(idle_pb, False, False, 0)
+
+        self.jobs_vbox.show_all()
+        self._manage_pulse_timer()
+
+        self._updating_light_par_ui = True
+        self.chk_light_parallel.set_active(bool(snap.get("light_parallel", False)))
+        self._updating_light_par_ui = False
+
+        if prof in ("ligero", "realtime"):
+            self.cmb_profile.set_active_id(prof)
+        if role in ("dev", "office", "strict"):
+            self.cmb_role.set_active_id(role)
+
+        prefs = snap.get("user_prefs", {})
+        self.cmb_tray_mode.set_active_id(prefs.get("tray_mode", "always"))
+        self.cmb_icon_style.set_active_id(prefs.get("icon_style", "color"))
+        self.cmb_notify_level.set_active_id(prefs.get("notify_level", "all"))
+
+    def _manage_pulse_timer(self):
+        if self._pulse_bars and not self._pulse_timer_id:
+            self._pulse_timer_id = GLib.timeout_add(250, self._on_pulse_tick)
+        elif not self._pulse_bars and self._pulse_timer_id:
+            GLib.source_remove(self._pulse_timer_id)
+            self._pulse_timer_id = 0
+
+    def _on_pulse_tick(self):
+        if not self._pulse_bars or not self.window.get_visible():
+            self._pulse_timer_id = 0
+            return False
+        for pb in self._pulse_bars:
+            pb.pulse()
+        return True
+
+
+# ------------------------------------------------------------------------------
+# Aplicación Principal de Bandeja (XApp.StatusIcon + Ayatana + Gio.FileMonitor)
+# ------------------------------------------------------------------------------
+class TrayApplication:
+    def __init__(self, paths: GuardPaths, open_cc_on_start: bool = False):
+        self.paths = paths
+        self.state_mgr = StateManager(paths)
+        self.open_cc_on_start = open_cc_on_start
+        self.standalone_window = False
+        self.current_snapshot = self.state_mgr.get_snapshot(refresh_status=True)
+
+        self.monitors = []
+        self._watched_dirs = set()
+        self._debounce_id = 0
+        self._debounce_need_full = False
+        self._pause_timer_id = 0
+        self._hold_timer_id = 0
+
+        self.control_center = None
+        self.menu = Gtk.Menu()
+        self.tray_backend = None
+        self.xapp_icon = None
+        self.ayatana_ind = None
+
+        self._init_tray_icon()
+        self._setup_file_monitors()
+        self.refresh_ui(refresh_status=False)
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_sigusr1)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_sigterm)
+
+        if self.open_cc_on_start:
+            GLib.idle_add(self.open_control_center)
+
+    def _init_tray_icon(self):
+        if HAS_XAPP:
+            self.tray_backend = "xapp"
+            self.xapp_icon = XApp.StatusIcon.new()
+            self.xapp_icon.set_name("clamguard")
+            self.xapp_icon.set_secondary_menu(self.menu)
+            self.xapp_icon.connect("activate", lambda *_: self.open_control_center())
+        elif HAS_AYATANA:
+            self.tray_backend = "ayatana"
+            self.ayatana_ind = AyatanaAppIndicator3.Indicator.new_with_path(
+                "clamguard",
+                "clamguard-active",
+                AyatanaAppIndicator3.IndicatorCategory.SYSTEM_SERVICES,
+                str(self.paths.icons_dir),
+            )
+            self.ayatana_ind.set_menu(self.menu)
+        else:
+            self.standalone_window = True
+
+    def _setup_file_monitors(self):
+        self.paths.user_conf_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.paths.user_conf_dir, 0o700)
+        self.paths.user_cache_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.paths.user_cache_dir, 0o700)
+        self.paths.user_jobs_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.paths.user_jobs_dir, 0o700)
+        self._ensure_file_monitors()
+
+    def _ensure_file_monitors(self):
+        watch_dirs = [
+            (self.paths.run_dir, False),
+            (self.paths.jobs_dir, False),
+            (self.paths.etc_dir, True),
+            (self.paths.state_dir, False),
+            (self.paths.user_conf_dir, False),
+            (self.paths.user_cache_dir, False),
+            (self.paths.user_jobs_dir, False),
+            (Path(f"{self.paths.prefix}/mnt"), False),
+        ]
+        user = get_current_username()
+        if user:
+            for base in (Path(f"{self.paths.prefix}/media/{user}"), Path(f"{self.paths.prefix}/run/media/{user}")):
+                watch_dirs.append((base, False))
+
+        # Si un directorio todavía no existe (ej. /run/clamguard tras boot), vigilar su padre
+        expanded = list(watch_dirs)
+        for directory, needs_full in watch_dirs:
+            if not directory.is_dir():
+                parent = directory.parent
+                if parent.is_dir():
+                    expanded.append((parent, needs_full))
+
+        for directory, needs_full in expanded:
+            key = str(directory)
+            if key in self._watched_dirs or not directory.is_dir():
+                continue
+            try:
+                gfile = Gio.File.new_for_path(key)
+                mon = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                mon.connect("changed", self._on_dir_changed, needs_full)
+                self.monitors.append(mon)
+                self._watched_dirs.add(key)
+            except Exception:
+                continue
+
+    def _on_dir_changed(self, _monitor, _file, _other, _event_type, needs_full):
+        self._ensure_file_monitors()
+        if needs_full:
+            self._debounce_need_full = True
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+        self._debounce_id = GLib.timeout_add(120, self._flush_debounce)
+
+    def _flush_debounce(self):
+        self._debounce_id = 0
+        need_full = self._debounce_need_full
+        self._debounce_need_full = False
+        self.refresh_ui(refresh_status=need_full)
+        return False
+
+    def _manage_pause_timer(self, snap: dict):
+        rem = int(snap.get("pause", {}).get("remaining_sec", 0))
+        if rem > 0 and not self._pause_timer_id:
+            self._pause_timer_id = GLib.timeout_add_seconds(30, self._on_pause_tick)
+        elif rem <= 0 and self._pause_timer_id:
+            GLib.source_remove(self._pause_timer_id)
+            self._pause_timer_id = 0
+
+    def _on_pause_tick(self):
+        self.refresh_ui(refresh_status=False)
+        rem = int(self.current_snapshot.get("pause", {}).get("remaining_sec", 0))
+        if rem <= 0:
+            self._pause_timer_id = 0
+            return False
+        return True
+
+    def _on_sigusr1(self):
+        self.open_control_center()
+        return True
+
+    def _on_sigterm(self):
+        Gtk.main_quit()
+        return False
+
+    def _manage_hold_timer(self, snap: dict):
+        now = int(time.time())
+        max_rem_ms = 0
+        for jb in snap.get("jobs", []):
+            if jb.get("state") == "completed":
+                rem = int(jb.get("hold_until_epoch", 0)) - now
+                if rem > 0:
+                    max_rem_ms = max(max_rem_ms, rem * 1000 + 200)
+        if self._hold_timer_id:
+            GLib.source_remove(self._hold_timer_id)
+            self._hold_timer_id = 0
+        if max_rem_ms > 0:
+            self._hold_timer_id = GLib.timeout_add(max_rem_ms, self._on_hold_expired)
+
+    def _on_hold_expired(self):
+        self._hold_timer_id = 0
+        self.refresh_ui(refresh_status=False)
+        return False
+
+    def refresh_ui(self, refresh_status: bool = False):
+        snap = self.state_mgr.get_snapshot(refresh_status=refresh_status)
+        self.current_snapshot = snap
+        self._manage_pause_timer(snap)
+        self._manage_hold_timer(snap)
+
+        if self.xapp_icon is not None:
+            self.xapp_icon.set_icon_name(snap["icon_path"])
+            self.xapp_icon.set_label(snap["label"])
+            self.xapp_icon.set_tooltip_text(snap["tooltip"])
+            self.xapp_icon.set_visible(snap["visible"])
+        elif self.ayatana_ind is not None:
+            stem = Path(snap["icon_path"]).stem
+            self.ayatana_ind.set_icon_full(stem, STATE_LABELS_ES.get(snap["shield_state"], "ClamAV"))
+            self.ayatana_ind.set_label(snap["label"], "")
+            self.ayatana_ind.set_title(snap["tooltip"])
+            self.ayatana_ind.set_status(
+                AyatanaAppIndicator3.IndicatorStatus.ACTIVE
+                if snap["visible"]
+                else AyatanaAppIndicator3.IndicatorStatus.PASSIVE
+            )
+
+        self._rebuild_menu(snap)
+        if self.control_center is not None and self.control_center.window.get_visible():
+            self.control_center.update_from_snapshot(snap)
+
+    def _rebuild_menu(self, snap: dict):
+        for child in self.menu.get_children():
+            self.menu.remove(child)
+
+        state = snap["shield_state"]
+        prof = snap.get("profile", {}).get("effective", "desconocido")
+        role = snap.get("role", {}).get("active", "desconocido")
+        sigs = snap.get("signatures", {})
+        act = snap.get("activity", {})
+        pause = snap.get("pause", {})
+
+        def add_label_item(text):
+            it = Gtk.MenuItem(label=text)
+            it.set_sensitive(False)
+            self.menu.append(it)
+
+        add_label_item(f"ClamAV Guard — {STATE_LABELS_ES.get(state, state)}")
+        age_h = sigs.get("age_hours", -1)
+        age_str = f"{age_h}h" if age_h >= 0 else "N/D"
+        add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {age_str}")
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        jobs = snap.get("jobs", [])
+        if jobs:
+            for jb in jobs[:4]:
+                jstate = jb.get("state", "scanning")
+                cur = int(jb.get("current", 0))
+                tot = int(jb.get("total", 0))
+                phase = jb.get("phase") or jstate
+                txt = f"[{phase}] {cur}/{tot}" if tot > 0 else f"[{phase}]"
+                add_label_item(f"{txt} — {jb.get('public_scope') or jb.get('scan_type')}")
+                if jstate == "scanning" and jb.get("job_id"):
+                    mi_p = Gtk.MenuItem(label=f"  ⏸ Pausar ({jb.get('public_scope') or jb.get('scan_type')})")
+                    mi_p.connect("activate", lambda _w, j=jb: self.control_job("pause", j))
+                    self.menu.append(mi_p)
+                elif jstate == "scan_paused" and jb.get("job_id"):
+                    mi_r = Gtk.MenuItem(label=f"  ▶ Reanudar ({jb.get('public_scope') or jb.get('scan_type')})")
+                    mi_r.connect("activate", lambda _w, j=jb: self.control_job("resume", j))
+                    self.menu.append(mi_r)
+                if jstate != "completed":
+                    mi_c = Gtk.MenuItem(label=f"  ⏹ Cancelar ({jb.get('public_scope') or jb.get('scan_type')})")
+                    mi_c.connect("activate", lambda _w, j=jb: self.control_job("cancel", j))
+                    self.menu.append(mi_c)
+            self.menu.append(Gtk.SeparatorMenuItem())
+
+        if state == "threat":
+            mi_ack = Gtk.MenuItem(label="✔ Marcar alerta de amenaza como revisada")
+            mi_ack.connect("activate", lambda *_: self.ack_threat())
+            self.menu.append(mi_ack)
+            self.menu.append(Gtk.SeparatorMenuItem())
+
+        mi_cc = Gtk.MenuItem(label="Abrir Centro de Control…")
+        mi_cc.connect("activate", lambda *_: self.open_control_center())
+        self.menu.append(mi_cc)
+
+        mi_sf = Gtk.MenuItem(label="Escanear archivo…")
+        mi_sf.connect("activate", lambda *_: self.prompt_scan_path(folder=False))
+        self.menu.append(mi_sf)
+
+        mi_sd = Gtk.MenuItem(label="Escanear carpeta…")
+        mi_sd.connect("activate", lambda *_: self.prompt_scan_path(folder=True))
+        self.menu.append(mi_sd)
+
+        # Submenú Dispositivos montados (/media, /run/media, /mnt)
+        mi_usb = Gtk.MenuItem(label="Analizar dispositivo montado")
+        usb_sub = Gtk.Menu()
+        devices = fetch_mounted_devices(self.paths)
+        if devices:
+            for dev in devices:
+                mp = dev.get("mountpoint", "")
+                lbl = dev.get("label") or os.path.basename(mp)
+                sz = dev.get("size", "?")
+                it = Gtk.MenuItem(label=f"Escanear {lbl} [{sz}] ({mp})")
+                it.connect("activate", lambda _w, target=mp: self.launch_scan_device(target))
+                usb_sub.append(it)
+        else:
+            empty = Gtk.MenuItem(label="(Sin dispositivos montados)")
+            empty.set_sensitive(False)
+            usb_sub.append(empty)
+        mi_usb.set_submenu(usb_sub)
+        self.menu.append(mi_usb)
+
+        mi_sys = Gtk.MenuItem(label="Analizar todo el sistema (/)…")
+        mi_sys.connect("activate", lambda *_: self.prompt_scan_system())
+        self.menu.append(mi_sys)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Submenú Pausa / Desactivación Multinivel
+        mi_pause = Gtk.MenuItem(label="Pausar / Desactivar protección")
+        pause_sub = Gtk.Menu()
+        if pause.get("active"):
+            mi_res = Gtk.MenuItem(label="▶ Reanudar toda la protección")
+            mi_res.connect("activate", lambda *_: self.run_ops_action("pause-resume", "all", label="Reanudando protección…"))
+            pause_sub.append(mi_res)
+            pause_sub.append(Gtk.SeparatorMenuItem())
+
+        for sc_key, sc_label in PAUSE_SCOPES:
+            sc_item = Gtk.MenuItem(label=sc_label)
+            dur_sub = Gtk.Menu()
+            for du_key, du_label in PAUSE_DURATIONS:
+                d_it = Gtk.MenuItem(label=du_label)
+                d_it.connect("activate", lambda _w, s=sc_key, d=du_key: self.request_pause_set(s, d))
+                dur_sub.append(d_it)
+            sc_item.set_submenu(dur_sub)
+            pause_sub.append(sc_item)
+        mi_pause.set_submenu(pause_sub)
+        self.menu.append(mi_pause)
+
+        # Submenú Perfil
+        mi_prof = Gtk.MenuItem(label="Perfil de rendimiento")
+        prof_sub = Gtk.Menu()
+        for pk, pl in (("ligero", "Ligero (bajo consumo)"), ("realtime", "Tiempo Real (clamd + clamonacc)"), ("auto", "Automático según hardware")):
+            prefix = "● " if pk == prof else "   "
+            it = Gtk.MenuItem(label=f"{prefix}{pl}")
+            it.connect("activate", lambda _w, p=pk: self.request_profile_apply(p))
+            prof_sub.append(it)
+        mi_prof.set_submenu(prof_sub)
+        self.menu.append(mi_prof)
+
+        # Submenú Rol
+        mi_role = Gtk.MenuItem(label="Rol de estación")
+        role_sub = Gtk.Menu()
+        for rk, rl in (("dev", "Desarrollador (dev)"), ("office", "Oficina (office)"), ("strict", "Estricto (strict)")):
+            prefix = "● " if rk == role else "   "
+            it = Gtk.MenuItem(label=f"{prefix}{rl}")
+            it.connect("activate", lambda _w, r=rk: self.run_admin_action("role-apply", r))
+            role_sub.append(it)
+        mi_role.set_submenu(role_sub)
+        self.menu.append(mi_role)
+
+        # No molestar (solo alertas de amenazas)
+        is_dnd = snap.get("user_prefs", {}).get("notify_level", "all") != "all"
+        mi_dnd = Gtk.CheckMenuItem(label="No molestar (solo amenazas)")
+        mi_dnd.set_active(is_dnd)
+        mi_dnd.connect("toggled", self._on_toggle_dnd)
+        self.menu.append(mi_dnd)
+
+        mi_upd = Gtk.MenuItem(label="Actualizar firmas ahora")
+        mi_upd.connect("activate", lambda *_: self.run_ops_action("signatures-update", label="Actualizando firmas…"))
+        self.menu.append(mi_upd)
+
+        mi_ff = Gtk.MenuItem(label="Sincronizar feeds Fangfrisch")
+        mi_ff.connect("activate", lambda *_: self.run_ops_action("fangfrisch-sync", label="Sincronizando Fangfrisch…"))
+        self.menu.append(mi_ff)
+
+        mi_st = Gtk.MenuItem(label="Autoprueba EICAR (self-test)")
+        mi_st.connect("activate", lambda *_: self.run_ops_action("self-test", label="Autoprueba EICAR…"))
+        self.menu.append(mi_st)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        mi_tui = Gtk.MenuItem(label="Abrir consola interactiva (TUI)")
+        mi_tui.connect("activate", lambda *_: open_terminal_tui(self.paths.cli_bin))
+        self.menu.append(mi_tui)
+
+        mi_self_upd = Gtk.MenuItem(label="Actualizar Workstation-ClamGuard…")
+        mi_self_upd.connect("activate", lambda *_: self.check_and_prompt_update())
+        self.menu.append(mi_self_upd)
+
+        mi_about = Gtk.MenuItem(label="Acerca de Workstation-ClamGuard…")
+        mi_about.connect("activate", lambda *_: self.show_about_dialog())
+        self.menu.append(mi_about)
+
+        mi_quit = Gtk.MenuItem(label="Cerrar icono de bandeja")
+        mi_quit.connect("activate", lambda *_: self.quit_by_user())
+        self.menu.append(mi_quit)
+
+        self.menu.show_all()
+
+    def quit_by_user(self):
+        try:
+            self.paths.cc_open_flag.unlink()
+        except OSError:
+            pass
+        Gtk.main_quit()
+
+    # -- Acciones interactivas --
+    def open_control_center(self):
+        if self.control_center is None:
+            self.control_center = ControlCenterWindow(self)
+        self.control_center.present_window()
+        return False
+
+    def confirm_dialog(self, title: str, message: str, parent=None) -> bool:
+        dlg = Gtk.MessageDialog(
+            transient_for=parent,
+            flags=0,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=title,
+        )
+        dlg.format_secondary_text(message)
+        resp = dlg.run()
+        dlg.destroy()
+        return resp == Gtk.ResponseType.OK
+
+    def show_info(self, title: str, message: str, parent=None):
+        dlg = Gtk.MessageDialog(
+            transient_for=parent,
+            flags=0,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dlg.format_secondary_text(message)
+        dlg.run()
+        dlg.destroy()
+
+    def check_and_prompt_update(self, parent=None):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+
+        def _done(rc, out, err):
+            data = {}
+            try:
+                data = json.loads(out) if out.strip() else {}
+            except Exception:
+                data = {}
+            if rc != 0 or not data.get("ok"):
+                msg = data.get("error") or err.strip() or f"Error consultando el repositorio (rc={rc})."
+                self.show_error("No se pudo comprobar actualizaciones", msg, parent=parent_win)
+                return
+            ver = data.get("version", "1.0.0")
+            loc = (data.get("local_commit") or "unknown")[:12]
+            rem = (data.get("remote_commit") or "unknown")[:12]
+            repo_url = data.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard")
+            if not data.get("update_available"):
+                self.show_info(
+                    "Workstation-ClamGuard está al día",
+                    f"Versión instalada: v{ver} (commit {loc})\nRepositorio: {repo_url}",
+                    parent=parent_win,
+                )
+                return
+            if self.confirm_dialog(
+                "Actualización disponible",
+                f"Hay una nueva versión disponible en {repo_url}.\n\n"
+                f"Compilación local:  {loc}\n"
+                f"Compilación remota: {rem}\n\n"
+                "¿Deseas descargar, validar e instalar la actualización ahora?\n"
+                "(Se solicitará autorización de administrador Polkit y la interfaz se reiniciará automáticamente.)",
+                parent=parent_win,
+            ):
+                self.run_admin_action("self-update")
+
+        run_async_command([self.paths.cli_bin, "update", "--check", "--json"], on_done=_done)
+
+    def show_about_dialog(self, parent=None):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+        info = {
+            "name": "Workstation-ClamGuard",
+            "version": "1.0.0",
+            "commit": "unknown",
+            "license": "GPL-2.0-or-later",
+            "repo_url": "https://github.com/DonEmilioJose/Workstation-ClamGuard",
+            "trademark_notice": (
+                "Workstation-ClamGuard es un proyecto independiente de código abierto y no está "
+                "afiliado, patrocinado ni respaldado oficialmente por Cisco Systems, Inc. ni por "
+                "Cisco Talos. ClamAV® es una marca registrada de Cisco Systems, Inc."
+            ),
+        }
+        try:
+            proc = subprocess.run(
+                [self.paths.cli_bin, "about", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                info.update(json.loads(proc.stdout))
+        except Exception:
+            pass
+
+        dlg = Gtk.AboutDialog(transient_for=parent_win, modal=True)
+        dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
+        commit_short = (info.get("commit") or "unknown")[:12]
+        dlg.set_version(f"v{info.get('version', '1.0.0')} ({commit_short})")
+        dlg.set_comments(
+            "Orquestador modular de seguridad antivirus para estaciones de trabajo Linux.\n\n"
+            "Motor: ClamAV® (Cisco Talos, GPLv2) | Feeds: Fangfrisch (GPLv3), URLhaus (CC0), Sanesecurity.\n\n"
+            + info.get("trademark_notice", "")
+        )
+        dlg.set_website(info.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard"))
+        dlg.set_website_label("Repositorio GitHub (DonEmilioJose/Workstation-ClamGuard)")
+        dlg.set_license_type(Gtk.License.GPL_2_0)
+
+        for cand in (
+            self.paths.repo_root / "LICENSE",
+            Path(f"{self.paths.prefix}/usr/local/share/clamguard/LICENSE"),
+            Path("/usr/local/share/clamguard/LICENSE"),
+        ):
+            if cand.is_file():
+                try:
+                    dlg.set_license(cand.read_text(encoding="utf-8", errors="ignore"))
+                    dlg.set_wrap_license(True)
+                    break
+                except OSError:
+                    pass
+
+        icon_path = compute_icon_path(self.paths.icons_dir, "active", "color")
+        if os.path.isfile(icon_path):
+            try:
+                from gi.repository import GdkPixbuf
+                dlg.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_path, 64, 64, True))
+            except Exception:
+                pass
+
+        dlg.run()
+        dlg.destroy()
+
+    def show_error(self, title: str, message: str, parent=None):
+        dlg = Gtk.MessageDialog(
+            transient_for=parent,
+            flags=0,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dlg.format_secondary_text(message)
+        dlg.run()
+        dlg.destroy()
+
+    def ack_threat(self):
+        write_threat_ack_epoch(self.paths)
+        self.refresh_ui(refresh_status=False)
+
+    def _on_toggle_dnd(self, check_item):
+        new_level = "threats-only" if check_item.get_active() else "all"
+        try:
+            save_user_prefs(self.paths, {"CG_USER_NOTIFY_LEVEL": new_level})
+            self.refresh_ui(refresh_status=False)
+        except Exception:
+            pass
+
+    def request_profile_apply(self, profile: str, parent=None):
+        if profile == "realtime" and self.current_snapshot.get("ram_warning_required"):
+            ram_gib = self.current_snapshot.get("hardware", {}).get("ram_gib", "?")
+            ok = self.confirm_dialog(
+                "Advertencia de memoria RAM (< 16 GiB)",
+                f"Este equipo cuenta con ~{ram_gib} GiB de RAM. El perfil 'realtime' mantiene "
+                "el demonio residente clamd + clamonacc en memoria (~1.2–1.6 GiB constantes).\n\n"
+                "¿Deseas activar Tiempo Real de todas formas?",
+                parent=parent,
+            )
+            if not ok:
+                return
+        self.run_admin_action("profile-apply", profile)
+
+    def request_pause_set(self, scope: str, duration: str, parent=None):
+        if duration == "permanent":
+            ok = self.confirm_dialog(
+                "Desactivación permanente",
+                f"Vas a desactivar el nivel '{scope}' de forma permanente (persistirá tras reiniciar el equipo).\n\n"
+                "¿Confirmas esta acción?",
+                parent=parent,
+            )
+            if not ok:
+                return
+        self.run_admin_action("pause-set", scope, duration)
+
+    def run_admin_action(self, *args: str, on_success=None):
+        cmd = build_admin_command(self.paths, *args)
+
+        def _done(rc, _out, err):
+            self.refresh_ui(refresh_status=True)
+            if rc == 0:
+                if on_success:
+                    on_success()
+            elif rc not in (126, 127):
+                self.show_error(f"Error al ejecutar {args[0]}", err.strip() or f"Código de salida {rc}")
+
+        run_async_command(cmd, on_done=_done)
+
+    def run_ops_action(self, *args: str, label: str = "", on_success=None):
+        cmd = build_ops_command(self.paths, *args)
+
+        def _done(rc, _out, err):
+            self.refresh_ui(refresh_status=True)
+            if rc == 0:
+                if on_success:
+                    on_success()
+            elif rc not in (126, 127, 130):
+                self.show_error(f"Error al ejecutar {label or args[0]}", err.strip() or f"Código de salida {rc}")
+
+        run_async_command(cmd, on_done=_done)
+
+    def control_job(self, action: str, job: dict):
+        cmd = build_job_control_command(self.paths, action, job)
+        run_async_command(cmd, on_done=lambda rc, o, e: self.refresh_ui(refresh_status=False))
+
+    def cancel_active_scan(self):
+        cmd = build_cancel_command(self.paths, self.current_snapshot.get("activity", {}))
+        run_async_command(cmd, on_done=lambda rc, o, e: self.refresh_ui(refresh_status=False))
+
+    def prompt_scan_path(self, folder: bool = False, parent=None):
+        action = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
+        title = "Seleccionar carpeta para escanear" if folder else "Seleccionar archivo para escanear"
+        dlg = Gtk.FileChooserDialog(title=title, parent=parent, action=action)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Escanear", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        target = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if target:
+            self.launch_scan_path(target)
+
+    def prompt_scan_device(self, parent=None):
+        devices = fetch_mounted_devices(self.paths)
+        if not devices:
+            self.show_error(
+                "Sin dispositivos montados",
+                "No se detectaron unidades extraíbles ni particiones montadas en /media, /run/media o /mnt.",
+                parent=parent,
+            )
+            return
+        dlg = Gtk.Dialog(title="Analizar un dispositivo", transient_for=parent, flags=0)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Escanear dispositivo", Gtk.ResponseType.OK)
+        dlg.set_default_size(460, 140)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        box.add(Gtk.Label(label="Selecciona el volumen montado a analizar (política segura USB 500 MiB):", xalign=0.0))
+        cmb = Gtk.ComboBoxText()
+        for dev in devices:
+            mp = dev.get("mountpoint", "")
+            lbl = dev.get("label") or os.path.basename(mp)
+            sz = dev.get("size", "?")
+            fs = dev.get("fstype", "")
+            cmb.append(mp, f"{lbl}  [{sz} {fs}]  —  {mp}")
+        cmb.set_active(0)
+        box.add(cmb)
+        dlg.show_all()
+        resp = dlg.run()
+        chosen = cmb.get_active_id() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if chosen:
+            self.launch_scan_device(chosen)
+
+    def prompt_scan_system(self, parent=None):
+        dlg = Gtk.Dialog(title="Analizar todo el sistema de archivos (/)", transient_for=parent, flags=0)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Iniciar análisis de /", Gtk.ResponseType.OK)
+        dlg.set_default_size(500, 180)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        info = Gtk.Label(
+            label=(
+                "Se analizará todo el árbol de archivos '/' excluyendo pseudo-FS del kernel (/proc, /sys, /dev, /run).\n\n"
+                "Política OS-Safe: las amenazas en /home, /tmp, /var/tmp y /srv se aíslan automáticamente; "
+                "en directorios del SO (/usr, /lib, /etc, /boot) se reportan en Solo-Alerta para no dañar el sistema."
+            ),
+            xalign=0.0,
+        )
+        info.set_line_wrap(True)
+        box.add(info)
+        chk_deep = Gtk.CheckButton(label="Auditoría profunda (ignorar exclusiones de caché del rol)")
+        box.add(chk_deep)
+        dlg.show_all()
+        resp = dlg.run()
+        deep = chk_deep.get_active()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK:
+            self.launch_scan_system(no_excludes=deep)
+
+    def launch_scan_path(self, target: str):
+        cmd = [self.paths.cli_bin, "scan", "path"]
+        if self.current_snapshot.get("light_parallel"):
+            cmd.append("--light-parallel")
+        cmd.append(target)
+
+        def _done(rc, _out, err):
+            self.refresh_ui(refresh_status=False)
+            if rc not in (0, 1, 126, 127, 130):
+                self.show_error("Error al escanear ruta", err.strip() or f"Código de salida {rc}")
+
+        run_async_command(cmd, on_done=_done)
+
+    def launch_scan_device(self, target: str):
+        args = ["scan-device"]
+        if self.current_snapshot.get("light_parallel"):
+            args.append("--light-parallel")
+        args.append(b64url_encode(target))
+        self.run_ops_action(*args, label=f"Dispositivo {os.path.basename(target)}")
+
+    def launch_scan_system(self, no_excludes: bool = False):
+        args = ["scan-system"]
+        if no_excludes:
+            args.append("--no-excludes")
+        if self.current_snapshot.get("light_parallel"):
+            args.append("--light-parallel")
+        self.run_ops_action(*args, label="Sistema de archivos (/)")
+
+
+# ------------------------------------------------------------------------------
+# Single-Instance Lock + Entrada Principal
+# ------------------------------------------------------------------------------
+def acquire_single_instance(paths: GuardPaths, open_cc: bool):
+    paths.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(paths.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # Ya hay una instancia activa en esta sesión
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 32).decode("ascii", errors="ignore").strip()
+            if open_cc and raw.isdigit():
+                os.kill(int(raw), signal.SIGUSR1)
+        except OSError:
+            pass
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    return fd
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="clamguard-tray",
+        description="Applet de bandeja y Centro de Control GTK3 para Workstation-ClamGuard",
+    )
+    parser.add_argument("--self-check", action="store_true", help="Verifica dependencias GI, SVGs y máquina de estados en modo headless")
+    parser.add_argument("--dump-state", action="store_true", help="Muestra el estado actual evaluado en JSON y sale")
+    parser.add_argument("--dump-paths", action="store_true", help="Muestra rutas Real-Time, programadas y exclusiones en JSON y sale")
+    parser.add_argument("--dump-jobs", action="store_true", help="Muestra tareas activas/en cola, dispositivos montados y estado de paralelismo en JSON y sale")
+    parser.add_argument("--test-path", metavar="RUTA", help="Ejecuta el verificador dry-run de rutas por motor en JSON y sale")
+    parser.add_argument("--control-center", action="store_true", help="Abre directamente el Centro de Control GTK3")
+    parser.add_argument("--force-show", action="store_true", help="Ignora CG_USER_TRAY_MODE=disabled al arrancar")
+    args = parser.parse_args(argv)
+
+    paths = GuardPaths()
+
+    if args.self_check:
+        return run_self_check(paths)
+
+    if args.dump_state:
+        mgr = StateManager(paths)
+        snap = mgr.get_snapshot(refresh_status=True)
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.dump_paths:
+        payload = {
+            "paths_status": fetch_paths_status(paths),
+            "custom_exclusions": read_exclusions_rows(paths),
+            "role_exclusions": fetch_role_exclusions(paths),
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.dump_jobs:
+        mgr = StateManager(paths)
+        snap = mgr.get_snapshot(refresh_status=True)
+        payload = {
+            "shield_state": snap["shield_state"],
+            "label": snap["label"],
+            "light_parallel": snap["light_parallel"],
+            "jobs": snap["jobs"],
+            "devices": fetch_mounted_devices(paths),
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.test_path:
+        res = run_path_test_query(paths, args.test_path)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if "error" not in res else 1
+
+    if not HAS_GI:
+        sys.stderr.write("[❌] PyGObject / GTK 3.0 no disponible en este entorno.\n")
+        return 1
+
+    prefs = parse_user_prefs(paths)
+    if prefs["tray_mode"] == "disabled" and not args.control_center and not args.force_show:
+        return 0
+
+    ok, _ = Gtk.init_check(None)
+    if not ok:
+        sys.stderr.write("[❌] No se detectó servidor gráfico (DISPLAY/WAYLAND_DISPLAY).\n")
+        return 1
+
+    lock_fd = acquire_single_instance(paths, open_cc=args.control_center)
+    if lock_fd is None:
+        return 0
+
+    try:
+        _app = TrayApplication(paths, open_cc_on_start=args.control_center)
+        Gtk.main()
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
