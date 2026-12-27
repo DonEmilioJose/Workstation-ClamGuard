@@ -11,6 +11,10 @@ if [[ -z "${_CG_CORE_LOADED:-}" ]]; then
   # shellcheck source=lib/core.sh
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/core.sh"
 fi
+if [[ -z "${_CG_NOTIFY_LOADED:-}" && -f "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/notify.sh" ]]; then
+  # shellcheck source=lib/notify.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/notify.sh"
+fi
 
 cg_read_build_info() {
   cg_init_paths
@@ -171,6 +175,9 @@ cg_update_apply() {
     return 1
   fi
 
+  # Blindaje contra SIGPIPE/SIGHUP cuando install detiene clamguard-tray (ADR-016)
+  trap '' PIPE HUP
+
   cg_load_config
   cg_ensure_safe_run_dir || return $?
 
@@ -230,7 +237,28 @@ cg_update_apply() {
 
   cg_log_step "Instalando nueva versión preservando perfil=${cur_profile} y rol=${cur_role}..."
   local inst_rc=0
-  CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install --profile "$cur_profile" --role "$cur_role" --yes || inst_rc=$?
+  if [[ ! -t 1 ]]; then
+    local upd_log=""
+    mkdir -p "$CG_LOG_DIR" 2>/dev/null || true
+    if [[ -d "$CG_LOG_DIR" && -w "$CG_LOG_DIR" ]]; then
+      upd_log="${CG_LOG_DIR}/self-update.log"
+    else
+      upd_log="${CG_RUN_PRIV_TMP_DIR}/self-update.log"
+    fi
+    CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
+      --profile "$cur_profile" --role "$cur_role" --yes </dev/null >"$upd_log" 2>&1 || inst_rc=$?
+    if (( inst_rc != 0 )); then
+      tail -n 25 "$upd_log" >&2 2>/dev/null || true
+      if declare -F cg_notify_send >/dev/null 2>&1; then
+        cg_notify_send "critical" "error" \
+          "Error al actualizar Workstation-ClamGuard" \
+          "La instalación devolvió código ${inst_rc}. Revisa ${upd_log}." || true
+      fi
+    fi
+  else
+    CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
+      --profile "$cur_profile" --role "$cur_role" --yes || inst_rc=$?
+  fi
   rm -rf "$stage_dir"
 
   if (( inst_rc != 0 )); then
@@ -238,6 +266,13 @@ cg_update_apply() {
     return "$inst_rc"
   fi
 
-  cg_log_ok "${CG_APP_NAME} actualizado correctamente desde ${CG_REPO_URL}."
+  cg_read_build_info
+  if declare -F cg_notify_send >/dev/null 2>&1; then
+    cg_notify_send "normal" "info" \
+      "Workstation-ClamGuard actualizado" \
+      "Versión activa: v${CG_BUILD_VERSION} (${CG_BUILD_COMMIT:0:12})." || true
+  fi
+
+  cg_log_ok "${CG_APP_NAME} actualizado correctamente desde ${CG_REPO_URL}." 2>/dev/null || true
   return 0
 }

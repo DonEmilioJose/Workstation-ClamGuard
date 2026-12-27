@@ -46,6 +46,14 @@ _cg_tui_header() {
       printf '  %sPausa:    ACTIVA (%s — %s)%s\n' "${CG_CLR_YELLOW}" "$CG_PAUSE_ACTIVE_SCOPES" "$CG_PAUSE_MODE" "${CG_CLR_RESET}"
     fi
   fi
+  if declare -F cg_milestones_query >/dev/null 2>&1; then
+    cg_milestones_query
+    printf '  Firmas:   ClamAV=%s (%s) | Fangfrisch=%s (%s)\n' \
+      "${CG_MS_SIGNATURES_TS:-never}" "${CG_MS_SIGNATURES_RESULT:-never}" \
+      "${CG_MS_FANGFRISCH_TS:-never}" "${CG_MS_FANGFRISCH_RESULT:-never}"
+    printf '  Escaneos: Inc=%s | Semanal=%s | Sistema(/)=%s\n' \
+      "${CG_MS_INCREMENTAL_TS:-never}" "${CG_MS_FULL_TS:-never}" "${CG_MS_SYSTEM_TS:-never}"
+  fi
   printf '%s--------------------------------------------------------------------%s\n' "${CG_CLR_DIM}" "${CG_CLR_RESET}"
   printf '  1) Ver estado completo del sistema (status)\n'
   printf '  2) Listar perfiles y cuotas adaptativas (profile list)\n'

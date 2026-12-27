@@ -63,6 +63,7 @@ cg_init_paths() {
   CG_EXCLUSIONS_FILE="${CG_ETC_DIR}/exclusions.tsv"
   CG_CLAMAV_FP_FILE="${CG_VAR_CLAMAV_DIR}/clamguard-local.fp"
   CG_HISTORY_FILE="${CG_STATE_DIR}/history.tsv"
+  CG_MILESTONES_FILE="${CG_STATE_DIR}/milestones.tsv"
 
   CG_CLAMAV_ETC_DIR="${prefix}/etc/clamav"
   CG_CLAMD_CONF="${CG_CLAMAV_ETC_DIR}/clamd.conf"

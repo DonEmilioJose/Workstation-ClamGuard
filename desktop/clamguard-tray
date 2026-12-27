@@ -761,6 +761,78 @@ def compute_label(activity: dict, shield_state: str, jobs: list = None) -> str:
     return base_lbl
 
 
+def format_elapsed_es(age_minutes: int) -> str:
+    if age_minutes is None or age_minutes < 0:
+        return "N/D"
+    if age_minutes == 0:
+        return "hace <1m"
+    if age_minutes < 60:
+        return f"hace {age_minutes}m"
+    if age_minutes < 1440:
+        return f"hace {age_minutes // 60}h"
+    return f"hace {age_minutes // 1440}d"
+
+
+def format_signatures_summary(sigs: dict, include_limit: bool = True) -> str:
+    if not isinstance(sigs, dict):
+        return "sin bases detectadas"
+    age_h = sigs.get("age_hours", -1)
+    age_m = sigs.get("age_minutes", -1)
+    if (age_m is None or age_m < 0) and isinstance(age_h, int) and age_h >= 0:
+        age_m = age_h * 60
+    if age_m is None or age_m < 0:
+        return "sin bases detectadas"
+
+    status_word = "CADUCADAS" if sigs.get("stale") else "al día"
+    parts = [status_word, f"base {format_elapsed_es(int(age_m))}"]
+
+    chk_m = sigs.get("checked_age_minutes", -1)
+    if isinstance(chk_m, int) and chk_m >= 0:
+        parts.append(f"verificado {format_elapsed_es(chk_m)}")
+
+    summary = " · ".join(parts)
+    if include_limit:
+        max_h = sigs.get("max_age_hours", 72)
+        summary = f"{summary} (límite {max_h}h)"
+    return summary
+
+
+def format_milestone_cell(entry: dict, kind: str) -> str:
+    if not isinstance(entry, dict):
+        return "Sin registro"
+    ts = entry.get("timestamp", "")
+    epoch = int(entry.get("epoch", 0) or 0)
+    if not ts or ts == "never" or epoch <= 0:
+        return "Sin registro"
+
+    try:
+        local_dt = time.strftime("%d/%m %H:%M", time.localtime(epoch))
+    except (OSError, ValueError):
+        local_dt = ts[:16]
+
+    age_min = entry.get("age_minutes", -1)
+    if not isinstance(age_min, int) or age_min < 0:
+        age_min = max(0, (int(time.time()) - epoch) // 60)
+    rel = format_elapsed_es(age_min)
+
+    res = str(entry.get("result", "") or "")
+    threats = int(entry.get("threats_found", 0) or 0)
+    if res == "updated":
+        state_txt = "Al día" if kind == "signatures" else "Sincronizado"
+    elif res in ("clean", "ok"):
+        state_txt = "Limpio"
+    elif res == "threats_isolated":
+        state_txt = f"{threats} aislada(s)" if threats > 0 else "Amenaza aislada"
+    elif res in ("os_safe_alert", "alert_only"):
+        state_txt = f"{threats} en alerta" if threats > 0 else "Alerta"
+    elif res == "error":
+        state_txt = "Error"
+    else:
+        state_txt = res or "OK"
+
+    return f"{local_dt} ({rel}) · {state_txt}"
+
+
 def compute_tooltip(snapshot: dict) -> str:
     state = snapshot["shield_state"]
     prof = snapshot.get("profile", {}).get("effective", "desconocido")
@@ -816,10 +888,9 @@ def compute_tooltip(snapshot: dict) -> str:
             lines.append(f"Pausa activa ({scopes}): {pause.get('mode', 'activa')}")
 
     age_h = sigs.get("age_hours", -1)
-    max_h = sigs.get("max_age_hours", 72)
     if age_h >= 0:
         stale_txt = " [CADUCADAS]" if sigs.get("stale") else " [OK]"
-        lines.append(f"Firmas: hace {age_h}h (máx {max_h}h){stale_txt}")
+        lines.append(f"Firmas: {format_signatures_summary(sigs, include_limit=True)}{stale_txt}")
     else:
         lines.append("Firmas: sin bases detectadas [CADUCADAS]")
 
@@ -1273,6 +1344,7 @@ class StateManager:
             "profile": prof,
             "role": role,
             "signatures": sigs,
+            "milestones": base.get("milestones", {}),
             "quarantine": quar,
             "paths": paths_info,
             "pause": pause,
@@ -1421,6 +1493,30 @@ def run_self_check(paths: GuardPaths) -> int:
         errors.append("classify_elevation_failure no detectó user_cancelled")
     if ISSUES_URL != "https://github.com/DonEmilioJose/Workstation-ClamGuard/issues":
         errors.append(f"ISSUES_URL inesperado: {ISSUES_URL}")
+
+    # Validar helpers de estado dual de firmas y cuadro de 5 hitos (ADR-016)
+    if format_elapsed_es(0) != "hace <1m" or format_elapsed_es(45) != "hace 45m" or format_elapsed_es(360) != "hace 6h":
+        errors.append("format_elapsed_es devolvió formato inesperado")
+    dual_ok = format_signatures_summary(
+        {"age_hours": 7, "age_minutes": 420, "checked_age_minutes": 0, "max_age_hours": 72, "stale": False},
+        include_limit=True,
+    )
+    if "al día" not in dual_ok or "base hace 7h" not in dual_ok or "verificado hace <1m" not in dual_ok:
+        errors.append(f"format_signatures_summary (al día) inesperado: {dual_ok}")
+    dual_stale = format_signatures_summary(
+        {"age_hours": 80, "age_minutes": 4800, "checked_age_minutes": 0, "max_age_hours": 72, "stale": True},
+        include_limit=True,
+    )
+    if "CADUCADAS" not in dual_stale:
+        errors.append(f"format_signatures_summary (stale) inesperado: {dual_stale}")
+    if format_milestone_cell({}, "system") != "Sin registro":
+        errors.append("format_milestone_cell vacío no devolvió 'Sin registro'")
+    ms_sample = format_milestone_cell(
+        {"timestamp": "2026-12-27T14:00:00Z", "epoch": 1798380000, "age_minutes": 15, "threats_found": 0, "result": "clean"},
+        "incremental",
+    )
+    if "hace 15m" not in ms_sample or "Limpio" not in ms_sample:
+        errors.append(f"format_milestone_cell inesperado: {ms_sample}")
 
     report = {
         "ok": len(errors) == 0,
@@ -1577,6 +1673,35 @@ class ControlCenterWindow:
         hdr_actions.pack_start(btn_about, False, False, 0)
         header.pack_end(hdr_actions, False, False, 0)
         vbox.pack_start(header, False, False, 0)
+
+        # Cuadro compacto de 5 hitos operativos (ADR-016)
+        ms_frame = Gtk.Frame(label="Últimas Ejecuciones")
+        ms_grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        ms_grid.set_border_width(8)
+        ms_grid.set_column_homogeneous(True)
+
+        self._milestone_labels = {}
+        ms_specs = (
+            ("signatures", "Firmas ClamAV", 0, 0),
+            ("fangfrisch", "Feeds Fangfrisch", 1, 0),
+            ("incremental", "Análisis incremental", 2, 0),
+            ("full", "Completo semanal", 0, 1),
+            ("system", "Sistema de archivos (/)", 1, 1),
+        )
+        for key, title, col, row in ms_specs:
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            lbl_k = Gtk.Label(xalign=0.0)
+            lbl_k.set_markup(f"<small><b>{GLib.markup_escape_text(title)}</b></small>")
+            lbl_v = Gtk.Label(label="Sin registro", xalign=0.0)
+            lbl_v.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl_v.set_hexpand(True)
+            cell.pack_start(lbl_k, False, False, 0)
+            cell.pack_start(lbl_v, False, False, 0)
+            ms_grid.attach(cell, col, row, 1, 1)
+            self._milestone_labels[key] = lbl_v
+
+        ms_frame.add(ms_grid)
+        vbox.pack_start(ms_frame, False, False, 0)
 
         # Banner de pausa
         self.pause_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2327,11 +2452,17 @@ class ControlCenterWindow:
         prof = snap.get("profile", {}).get("effective", "desconocido")
         role = snap.get("role", {}).get("active", "desconocido")
         sigs = snap.get("signatures", {})
-        age_txt = f"hace {sigs.get('age_hours')}h" if sigs.get("age_hours", -1) >= 0 else "sin bases"
+        sig_txt = format_signatures_summary(sigs, include_limit=True)
         self.lbl_state_sub.set_text(
-            f"Perfil activo: {prof}   |   Rol: {role}   |   Firmas: {age_txt} (límite {sigs.get('max_age_hours', 72)}h)"
+            f"Perfil activo: {prof}   |   Rol: {role}   |   Firmas: {sig_txt}"
         )
         self.btn_ack_threat.set_visible(state == "threat")
+
+        milestones = snap.get("milestones", {})
+        for ms_key, ms_lbl in self._milestone_labels.items():
+            txt = format_milestone_cell(milestones.get(ms_key, {}), ms_key)
+            ms_lbl.set_text(txt)
+            ms_lbl.set_tooltip_text(txt)
 
         # Banner pausa
         pause = snap.get("pause", {})
@@ -2505,7 +2636,7 @@ class TrayApplication:
             (self.paths.run_dir, False),
             (self.paths.jobs_dir, False),
             (self.paths.etc_dir, True),
-            (self.paths.state_dir, False),
+            (self.paths.state_dir, True),
             (self.paths.user_conf_dir, False),
             (self.paths.user_cache_dir, False),
             (self.paths.user_jobs_dir, False),
@@ -2592,7 +2723,7 @@ class TrayApplication:
 
     def _on_hold_expired(self):
         self._hold_timer_id = 0
-        self.refresh_ui(refresh_status=False)
+        self.refresh_ui(refresh_status=True)
         return False
 
     def refresh_ui(self, refresh_status: bool = False):
@@ -2620,6 +2751,8 @@ class TrayApplication:
         self._rebuild_menu(snap)
         if self.control_center is not None and self.control_center.window.get_visible():
             self.control_center.update_from_snapshot(snap)
+            if refresh_status:
+                self.control_center.reload_history()
 
     def _rebuild_menu(self, snap: dict):
         for child in self.menu.get_children():
@@ -2637,10 +2770,9 @@ class TrayApplication:
             it.set_sensitive(False)
             self.menu.append(it)
 
-        add_label_item(f"ClamAV Guard — {STATE_LABELS_ES.get(state, state)}")
-        age_h = sigs.get("age_hours", -1)
-        age_str = f"{age_h}h" if age_h >= 0 else "N/D"
-        add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {age_str}")
+        add_label_item(f"Workstation ClamGuard — {STATE_LABELS_ES.get(state, state)}")
+        sig_short = format_signatures_summary(sigs, include_limit=False)
+        add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {sig_short}")
         self.menu.append(Gtk.SeparatorMenuItem())
 
         jobs = snap.get("jobs", [])
@@ -2863,6 +2995,12 @@ class TrayApplication:
                 "(Se solicitará autorización de administrador Polkit y la interfaz se reiniciará automáticamente.)",
                 parent=parent_win,
             ):
+                if self.control_center is not None and self.control_center.window.get_visible():
+                    try:
+                        self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
+                        self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
+                    except OSError:
+                        pass
                 self.run_admin_action("self-update")
 
         run_async_command([self.paths.cli_bin, "update", "--check", "--json"], on_done=_done)

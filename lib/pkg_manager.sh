@@ -370,13 +370,38 @@ _cg_pkg_list_graphical_sessions() {
     done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
   fi
 
-  # Fallback para sudo en sesión gráfica local cuando loginctl no reporta Display/sesión
-  if [[ -z "$prefix" && -n "${SUDO_UID:-}" && -n "${SUDO_USER:-}" && "${SUDO_UID}" =~ ^[0-9]+$ && "${SUDO_UID}" != "0" ]]; then
-    if [[ "$seen_uids" != *" ${SUDO_UID} "* && -S "/run/user/${SUDO_UID}/bus" ]]; then
-      if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" || -S "/run/user/${SUDO_UID}/wayland-0" || -S "/tmp/.X11-unix/X0" ]]; then
+  # Fallback para sudo o pkexec en sesión gráfica local cuando loginctl no reporta Display/sesión (ADR-016)
+  local fb_uid="${SUDO_UID:-${PKEXEC_UID:-}}"
+  local fb_user="${SUDO_USER:-}"
+  if [[ -n "$fb_uid" && "$fb_uid" =~ ^[0-9]+$ && "$fb_uid" != "0" && "$seen_uids" != *" ${fb_uid} "* ]]; then
+    if [[ -z "$fb_user" ]]; then
+      if command -v getent >/dev/null 2>&1; then
+        fb_user="$(getent passwd "$fb_uid" 2>/dev/null | cut -d: -f1 || true)"
+      fi
+      if [[ -z "$fb_user" ]] && command -v id >/dev/null 2>&1; then
+        fb_user="$(id -nu "$fb_uid" 2>/dev/null || true)"
+      fi
+    fi
+    bus_path="${prefix}/run/user/${fb_uid}/bus"
+    local bus_ok="false"
+    if [[ -z "$prefix" ]]; then
+      [[ -S "$bus_path" ]] && bus_ok="true"
+    else
+      [[ -S "$bus_path" || -f "$bus_path" ]] && bus_ok="true"
+    fi
+    if [[ -n "$fb_user" && "$bus_ok" == "true" ]]; then
+      local has_disp="false"
+      if [[ -n "$prefix" || -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" || -S "/run/user/${fb_uid}/wayland-0" || -S "/tmp/.X11-unix/X0" ]]; then
+        has_disp="true"
+      fi
+      if [[ "$has_disp" == "true" ]]; then
         local fb_type="x11"
-        [[ -n "${WAYLAND_DISPLAY:-}" || -S "/run/user/${SUDO_UID}/wayland-0" ]] && fb_type="wayland"
-        printf '%s\t%s\t%s\t%s\t%s\n' "$SUDO_UID" "$SUDO_USER" "${DISPLAY:-:0}" "$fb_type" "${XDG_SESSION_ID:-}"
+        [[ -n "${WAYLAND_DISPLAY:-}" || -S "${prefix}/run/user/${fb_uid}/wayland-0" ]] && fb_type="wayland"
+        local fb_sid="${XDG_SESSION_ID:-}"
+        if [[ -z "$fb_sid" ]] && command -v loginctl >/dev/null 2>&1; then
+          fb_sid="$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$fb_uid" '$2==u {print $1; exit}' || true)"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$fb_uid" "$fb_user" "${DISPLAY:-:0}" "$fb_type" "$fb_sid"
       fi
     fi
   fi
@@ -412,14 +437,26 @@ _cg_pkg_stop_active_trays() {
           fi
         fi
         kill -TERM "$tpid" 2>/dev/null || true
-        sleep 0.2
       fi
-      rm -f "$lock_f" 2>/dev/null || true
     fi
 
     if [[ -z "$prefix" ]] && command -v pkill >/dev/null 2>&1; then
       pkill -TERM -u "$uid" -f "clamguard-tray" 2>/dev/null || true
     fi
+
+    # Esperar activamente la liberación del PID/flock (hasta 1.5s) antes de borrar lock_f (ADR-016)
+    if [[ -n "${tpid:-}" ]]; then
+      local _stop_i=0
+      while (( _stop_i < 15 )) && kill -0 "$tpid" 2>/dev/null; do
+        sleep 0.1
+        _stop_i=$((_stop_i + 1))
+      done
+      if kill -0 "$tpid" 2>/dev/null; then
+        kill -KILL "$tpid" 2>/dev/null || true
+        sleep 0.05
+      fi
+    fi
+    rm -f "$lock_f" 2>/dev/null || true
   done < <(_cg_pkg_list_graphical_sessions)
 }
 
@@ -512,7 +549,7 @@ _cg_pkg_start_active_trays() {
         local tray_lock="${xdg_rt}/clamguard-tray-${uid}.lock"
         if [[ -w "$cg_procs" ]]; then
           local _wait_i=0 new_tpid=""
-          while (( _wait_i < 6 )); do
+          while (( _wait_i < 12 )); do
             if [[ -r "$tray_lock" ]]; then
               new_tpid="$(tr -cd '0-9' < "$tray_lock" 2>/dev/null || true)"
               [[ -n "$new_tpid" ]] && break
@@ -799,6 +836,7 @@ cg_pkg_install() {
   esac
 
   cg_require_root "install" || return 1
+  trap '' PIPE
   _cg_pkg_cleanup_legacy_runtime || return $?
 
   cg_load_config

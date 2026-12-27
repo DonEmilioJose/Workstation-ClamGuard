@@ -668,6 +668,7 @@ cg_scan_incremental() {
     else
       mv -f "$next_ts_file" "$ref_file"
       _cg_scanner_record_last_scan "incremental" "$start_iso"
+      cg_activity_record_history "incremental" "/home,/tmp" "0" "0" "clean" "0"
     fi
     rm -f "$filelist"
     cg_notify_send "low" "info" "Workstation-ClamGuard: Escaneo incremental limpio" "Sin archivos nuevos o modificados."

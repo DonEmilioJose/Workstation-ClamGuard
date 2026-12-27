@@ -160,42 +160,70 @@ cg_query_signatures_info() {
   CG_SIG_COUNT=0
   CG_SIG_LAST_UPDATED="not_found"
   CG_SIG_AGE_HOURS=-1
+  CG_SIG_AGE_MINUTES=-1
+  CG_SIG_LAST_CHECKED="not_found"
+  CG_SIG_CHECKED_AGE_MINUTES=-1
   CG_SIG_STALE="true"
   local max_age_h="${CG_SIGNATURE_MAX_AGE_HOURS:-72}"
   [[ "$max_age_h" =~ ^[0-9]+$ ]] || max_age_h=72
 
-  if [[ ! -d "$CG_VAR_CLAMAV_DIR" || ! -r "$CG_VAR_CLAMAV_DIR" ]]; then
-    return 0
-  fi
+  local now_epoch
+  now_epoch="$(date -u '+%s')"
 
   local newest_epoch=0
-  local f mtime
-  shopt -s nullglob
-  for f in \
-    "${CG_VAR_CLAMAV_DIR}"/*.cvd \
-    "${CG_VAR_CLAMAV_DIR}"/*.cld \
-    "${CG_VAR_CLAMAV_DIR}"/*.ndb \
-    "${CG_VAR_CLAMAV_DIR}"/*.ldb \
-    "${CG_VAR_CLAMAV_DIR}"/*.hdb \
-    "${CG_VAR_CLAMAV_DIR}"/*.msb; do
-    [[ -f "$f" ]] || continue
-    CG_SIG_COUNT=$(( CG_SIG_COUNT + 1 ))
-    mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
-    if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > newest_epoch )); then
-      newest_epoch="$mtime"
-    fi
-  done
-  shopt -u nullglob
+  if [[ -d "$CG_VAR_CLAMAV_DIR" && -r "$CG_VAR_CLAMAV_DIR" ]]; then
+    local f mtime
+    shopt -s nullglob
+    for f in \
+      "${CG_VAR_CLAMAV_DIR}"/*.cvd \
+      "${CG_VAR_CLAMAV_DIR}"/*.cld \
+      "${CG_VAR_CLAMAV_DIR}"/*.ndb \
+      "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+      "${CG_VAR_CLAMAV_DIR}"/*.hdb \
+      "${CG_VAR_CLAMAV_DIR}"/*.msb; do
+      [[ -f "$f" ]] || continue
+      CG_SIG_COUNT=$(( CG_SIG_COUNT + 1 ))
+      mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > newest_epoch )); then
+        newest_epoch="$mtime"
+      fi
+    done
+    shopt -u nullglob
+  fi
 
   if (( newest_epoch > 0 )); then
     CG_SIG_LAST_UPDATED="$(date -u -d "@${newest_epoch}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown")"
-    local now_epoch
-    now_epoch="$(date -u '+%s')"
-    CG_SIG_AGE_HOURS=$(( (now_epoch - newest_epoch) / 3600 ))
-    (( CG_SIG_AGE_HOURS < 0 )) && CG_SIG_AGE_HOURS=0
+    CG_SIG_AGE_MINUTES=$(( (now_epoch - newest_epoch) / 60 ))
+    if (( CG_SIG_AGE_MINUTES < 0 )); then
+      CG_SIG_AGE_MINUTES=0
+    fi
+    CG_SIG_AGE_HOURS=$(( CG_SIG_AGE_MINUTES / 60 ))
     if (( CG_SIG_AGE_HOURS < max_age_h )); then
       CG_SIG_STALE="false"
     fi
+  fi
+
+  if declare -F cg_milestones_query >/dev/null 2>&1; then
+    cg_milestones_query
+    if [[ "${CG_MS_SIGNATURES_RESULT:-never}" == "updated" && "${CG_MS_SIGNATURES_EPOCH:-0}" =~ ^[0-9]+$ ]] && (( CG_MS_SIGNATURES_EPOCH > 0 )); then
+      local chk_ep="$CG_MS_SIGNATURES_EPOCH"
+      local chk_iso="$CG_MS_SIGNATURES_TS"
+      if (( newest_epoch > chk_ep )); then
+        chk_ep="$newest_epoch"
+        chk_iso="$CG_SIG_LAST_UPDATED"
+      fi
+      CG_SIG_LAST_CHECKED="$chk_iso"
+      CG_SIG_CHECKED_AGE_MINUTES=$(( (now_epoch - chk_ep) / 60 ))
+      if (( CG_SIG_CHECKED_AGE_MINUTES < 0 )); then
+        CG_SIG_CHECKED_AGE_MINUTES=0
+      fi
+    elif (( newest_epoch > 0 )); then
+      CG_SIG_LAST_CHECKED="$CG_SIG_LAST_UPDATED"
+      CG_SIG_CHECKED_AGE_MINUTES="$CG_SIG_AGE_MINUTES"
+    fi
+  elif (( newest_epoch > 0 )); then
+    CG_SIG_LAST_CHECKED="$CG_SIG_LAST_UPDATED"
+    CG_SIG_CHECKED_AGE_MINUTES="$CG_SIG_AGE_MINUTES"
   fi
 }
 
@@ -304,6 +332,9 @@ cg_cmd_status() {
     printf '    "db_files_count": %s,\n' "$CG_SIG_COUNT"
     printf '    "last_updated": "%s",\n' "$(cg_json_escape "$CG_SIG_LAST_UPDATED")"
     printf '    "age_hours": %s,\n' "$CG_SIG_AGE_HOURS"
+    printf '    "age_minutes": %s,\n' "$CG_SIG_AGE_MINUTES"
+    printf '    "last_checked": "%s",\n' "$(cg_json_escape "$CG_SIG_LAST_CHECKED")"
+    printf '    "checked_age_minutes": %s,\n' "$CG_SIG_CHECKED_AGE_MINUTES"
     printf '    "max_age_hours": %s,\n' "${CG_SIGNATURE_MAX_AGE_HOURS:-72}"
     printf '    "stale": %s\n' "$(cg_json_bool "$CG_SIG_STALE")"
     printf '  },\n'
@@ -335,6 +366,18 @@ cg_cmd_status() {
     printf '    "custom_exclusions_count": %s,\n' "${_p_excl_cnt:-0}"
     printf '    "downloads_excluded_warning": %s\n' "$_p_dl_warn"
     printf '  },\n'
+    printf '  "milestones": {\n'
+    printf '    "signatures": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"},\n' \
+      "$(cg_json_escape "${CG_MS_SIGNATURES_TS:-never}")" "${CG_MS_SIGNATURES_EPOCH:-0}" "${CG_MS_SIGNATURES_AGE_MIN:--1}" "${CG_MS_SIGNATURES_FILES:-0}" "${CG_MS_SIGNATURES_THREATS:-0}" "$(cg_json_escape "${CG_MS_SIGNATURES_RESULT:-never}")"
+    printf '    "fangfrisch": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"},\n' \
+      "$(cg_json_escape "${CG_MS_FANGFRISCH_TS:-never}")" "${CG_MS_FANGFRISCH_EPOCH:-0}" "${CG_MS_FANGFRISCH_AGE_MIN:--1}" "${CG_MS_FANGFRISCH_FILES:-0}" "${CG_MS_FANGFRISCH_THREATS:-0}" "$(cg_json_escape "${CG_MS_FANGFRISCH_RESULT:-never}")"
+    printf '    "incremental": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"},\n' \
+      "$(cg_json_escape "${CG_MS_INCREMENTAL_TS:-never}")" "${CG_MS_INCREMENTAL_EPOCH:-0}" "${CG_MS_INCREMENTAL_AGE_MIN:--1}" "${CG_MS_INCREMENTAL_FILES:-0}" "${CG_MS_INCREMENTAL_THREATS:-0}" "$(cg_json_escape "${CG_MS_INCREMENTAL_RESULT:-never}")"
+    printf '    "full": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"},\n' \
+      "$(cg_json_escape "${CG_MS_FULL_TS:-never}")" "${CG_MS_FULL_EPOCH:-0}" "${CG_MS_FULL_AGE_MIN:--1}" "${CG_MS_FULL_FILES:-0}" "${CG_MS_FULL_THREATS:-0}" "$(cg_json_escape "${CG_MS_FULL_RESULT:-never}")"
+    printf '    "system": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"}\n' \
+      "$(cg_json_escape "${CG_MS_SYSTEM_TS:-never}")" "${CG_MS_SYSTEM_EPOCH:-0}" "${CG_MS_SYSTEM_AGE_MIN:--1}" "${CG_MS_SYSTEM_FILES:-0}" "${CG_MS_SYSTEM_THREATS:-0}" "$(cg_json_escape "${CG_MS_SYSTEM_RESULT:-never}")"
+    printf '  },\n'
     printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
     printf '}\n'
     return 0
@@ -363,7 +406,8 @@ cg_cmd_status() {
   printf '  timers:         incremental=%s | weekly=%s\n' "$svc_inc_timer" "$svc_wk_timer"
 
   printf '\n%s[Firmas, Pausa & Cuarentena]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
-  printf '  Firmas locales: %s archivos (última: %s | desactualizadas: %s)\n' "$CG_SIG_COUNT" "$CG_SIG_LAST_UPDATED" "$CG_SIG_STALE"
+  printf '  Firmas locales: %s archivos (base: %s | verificado: %s | desactualizadas: %s)\n' \
+    "$CG_SIG_COUNT" "$CG_SIG_LAST_UPDATED" "$CG_SIG_LAST_CHECKED" "$CG_SIG_STALE"
   if [[ "$CG_PAUSE_IS_ANY_ACTIVE" == "true" ]]; then
     printf '  Pausa activa:   niveles=%s | modo=%s | restante=%ss\n' "$CG_PAUSE_ACTIVE_SCOPES" "$CG_PAUSE_MODE" "$CG_PAUSE_REMAINING_SEC"
   else
@@ -376,6 +420,13 @@ cg_cmd_status() {
     printf '  Cuarentena:     acceso restringido (usa sudo o clamguard quarantine list)\n'
   fi
   printf '  Último escaneo: %s\n' "$last_scan"
+
+  printf '\n%s[Últimas Ejecuciones]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
+  printf '  Firmas ClamAV:    %s (%s)\n' "${CG_MS_SIGNATURES_TS:-never}" "${CG_MS_SIGNATURES_RESULT:-never}"
+  printf '  Feeds Fangfrisch: %s (%s)\n' "${CG_MS_FANGFRISCH_TS:-never}" "${CG_MS_FANGFRISCH_RESULT:-never}"
+  printf '  Incremental:      %s (%s)\n' "${CG_MS_INCREMENTAL_TS:-never}" "${CG_MS_INCREMENTAL_RESULT:-never}"
+  printf '  Completo semanal: %s (%s)\n' "${CG_MS_FULL_TS:-never}" "${CG_MS_FULL_RESULT:-never}"
+  printf '  Sistema (/):      %s (%s)\n' "${CG_MS_SYSTEM_TS:-never}" "${CG_MS_SYSTEM_RESULT:-never}"
 }
 
 # ------------------------------------------------------------------------------
@@ -1069,7 +1120,11 @@ cg_cmd_tray() {
         cg_log_info "Applet de bandeja ya está en ejecución (PID=${pid})."
         return 0
       fi
-      nohup "$tray_bin" "$@" >/dev/null 2>&1 &
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "$tray_bin" "$@" </dev/null >/dev/null 2>&1 &
+      else
+        nohup "$tray_bin" "$@" </dev/null >/dev/null 2>&1 &
+      fi
       cg_log_ok "Applet de bandeja iniciado en segundo plano (PID=$!)."
       return 0
       ;;

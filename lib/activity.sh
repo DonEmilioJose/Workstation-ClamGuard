@@ -14,6 +14,7 @@ fi
 
 readonly CG_HISTORY_HEADER=$'TIMESTAMP_ISO\tEVENT_TYPE\tOWNER_UID\tPUBLIC_SCOPE\tFILES_SCANNED\tTHREATS_FOUND\tDURATION_SEC\tRESULT'
 readonly CG_HISTORY_MAX_ROWS=50
+readonly CG_MILESTONES_HEADER=$'KEY\tTIMESTAMP_ISO\tEPOCH\tFILES_SCANNED\tTHREATS_FOUND\tRESULT'
 
 # ------------------------------------------------------------------------------
 # Helpers de privacidad DAC y resolución de caché por usuario
@@ -312,6 +313,14 @@ cg_activity_record_history() {
       chmod 0644 "$tmp_h"
       mv -f "$tmp_h" "$CG_HISTORY_FILE"
     ) 9>"$lock_file" 2>/dev/null || true
+
+    case "$event_type" in
+      signatures|fangfrisch|incremental|full|system)
+        if [[ "$result_label" != "cancelled" && "$result_label" != "auto_cancelled_pause_timeout" ]]; then
+          cg_milestone_record "$event_type" "$now_iso" "$now_epoch" "$files_scanned" "$threats_found" "$result_label"
+        fi
+        ;;
+    esac
   else
     local udir=""
     udir="$(_cg_activity_resolve_user_cache_dir "${EUID:-$(id -u)}" 2>/dev/null || true)"
@@ -523,5 +532,258 @@ cg_history_list() {
     [[ -n "$ts" ]] || continue
     printf '%-20s %-12s %-5s %-18s %-7s %-7s %-6s %s\n' \
       "$ts" "$ev" "$uid" "${scope:0:18}" "$files" "$threats" "$dur" "$res"
+  done
+}
+
+# ------------------------------------------------------------------------------
+# Hitos Operativos Persistentes (ADR-016: /var/lib/clamguard/milestones.tsv)
+# Fuera del anillo de 50 filas de history.tsv, con fallback automático sin escritura
+# ------------------------------------------------------------------------------
+cg_milestone_record() {
+  local key="${1:-}"
+  local ts_iso="${2:-}"
+  local epoch="${3:-0}"
+  local files_scanned="${4:-0}"
+  local threats_found="${5:-0}"
+  local result_label="${6:-ok}"
+
+  case "$key" in
+    signatures|fangfrisch|incremental|full|system) ;;
+    *) return 0 ;;
+  esac
+
+  cg_is_root || return 0
+  cg_init_paths
+
+  [[ -n "$ts_iso" ]] || ts_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  [[ "$epoch" =~ ^[0-9]+$ && "$epoch" -gt 0 ]] || epoch="$(date -u '+%s')"
+  [[ "$files_scanned" =~ ^[0-9]+$ ]] || files_scanned="0"
+  [[ "$threats_found" =~ ^[0-9]+$ ]] || threats_found="0"
+  result_label="$(printf '%s' "$result_label" | tr '\t\r\n' '   ')"
+  [[ -n "$result_label" ]] || result_label="ok"
+
+  mkdir -p "$CG_STATE_DIR" "$CG_LOCK_DIR" 2>/dev/null || return 0
+  local lock_file="${CG_LOCK_DIR}/clamguard-milestones.lock"
+  (
+    flock -x -w 5 9 || exit 0
+    local tmp_m=""
+    tmp_m="$(mktemp "${CG_STATE_DIR}/.ms.XXXXXX" 2>/dev/null)" || exit 0
+    awk -F'\t' -v OFS='\t' \
+      -v hdr="$CG_MILESTONES_HEADER" \
+      -v k="$key" -v ts="$ts_iso" -v ep="$epoch" -v fs="$files_scanned" -v th="$threats_found" -v res="$result_label" '
+      BEGIN {
+        order[1]="signatures"; order[2]="fangfrisch"; order[3]="incremental"; order[4]="full"; order[5]="system";
+      }
+      NR > 1 && $1 != "" {
+        row[$1] = $0
+      }
+      END {
+        row[k] = k OFS ts OFS ep OFS fs OFS th OFS res
+        print hdr
+        for (i = 1; i <= 5; i++) {
+          ck = order[i]
+          if (ck in row) print row[ck]
+        }
+      }
+    ' "${CG_MILESTONES_FILE}" > "$tmp_m" 2>/dev/null || {
+      printf '%s\n%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$CG_MILESTONES_HEADER" "$key" "$ts_iso" "$epoch" "$files_scanned" "$threats_found" "$result_label" > "$tmp_m"
+    }
+    chmod 0644 "$tmp_m" 2>/dev/null || true
+    mv -f "$tmp_m" "$CG_MILESTONES_FILE" 2>/dev/null || rm -f "$tmp_m" 2>/dev/null || true
+  ) 9>"$lock_file" 2>/dev/null || true
+}
+
+_cg_milestone_set_vars() {
+  local upper="$1" ts="$2" ep="$3" files="$4" threats="$5" res="$6"
+  printf -v "CG_MS_${upper}_TS" '%s' "$ts"
+  printf -v "CG_MS_${upper}_EPOCH" '%s' "$ep"
+  printf -v "CG_MS_${upper}_FILES" '%s' "$files"
+  printf -v "CG_MS_${upper}_THREATS" '%s' "$threats"
+  printf -v "CG_MS_${upper}_RESULT" '%s' "$res"
+}
+
+cg_milestones_query() {
+  cg_init_paths
+  local now_epoch
+  now_epoch="$(date -u '+%s')"
+
+  local u
+  for u in SIGNATURES FANGFRISCH INCREMENTAL FULL SYSTEM; do
+    _cg_milestone_set_vars "$u" "never" "0" "0" "0" "never"
+    printf -v "CG_MS_${u}_AGE_MIN" '%s' "-1"
+  done
+
+  # Paso A: Leer milestones.tsv persistido
+  if [[ -r "$CG_MILESTONES_FILE" && ! -L "$CG_MILESTONES_FILE" ]]; then
+    local k ts ep files threats res
+    while IFS=$'\t' read -r k ts ep files threats res; do
+      [[ -n "$k" && "$k" != "KEY" ]] || continue
+      [[ "$ep" =~ ^[0-9]+$ ]] || ep=0
+      [[ "$files" =~ ^[0-9]+$ ]] || files=0
+      [[ "$threats" =~ ^[0-9]+$ ]] || threats=0
+      case "$k" in
+        signatures)  _cg_milestone_set_vars "SIGNATURES"  "$ts" "$ep" "$files" "$threats" "$res" ;;
+        fangfrisch)  _cg_milestone_set_vars "FANGFRISCH"  "$ts" "$ep" "$files" "$threats" "$res" ;;
+        incremental) _cg_milestone_set_vars "INCREMENTAL" "$ts" "$ep" "$files" "$threats" "$res" ;;
+        full)        _cg_milestone_set_vars "FULL"        "$ts" "$ep" "$files" "$threats" "$res" ;;
+        system)      _cg_milestone_set_vars "SYSTEM"      "$ts" "$ep" "$files" "$threats" "$res" ;;
+      esac
+    done < "$CG_MILESTONES_FILE"
+  fi
+
+  # Paso B.1: Fallback automático sin escritura desde history.tsv para claves ausentes
+  if [[ -r "$CG_HISTORY_FILE" && ! -L "$CG_HISTORY_FILE" ]]; then
+    local h_ts h_ev h_uid h_scope h_files h_threats h_dur h_res h_ep
+    local fb_sig_ts="" fb_sig_files=0 fb_sig_th=0 fb_sig_res=""
+    local fb_ff_ts="" fb_ff_files=0 fb_ff_th=0 fb_ff_res=""
+    local fb_inc_ts="" fb_inc_files=0 fb_inc_th=0 fb_inc_res=""
+    local fb_full_ts="" fb_full_files=0 fb_full_th=0 fb_full_res=""
+    local fb_sys_ts="" fb_sys_files=0 fb_sys_th=0 fb_sys_res=""
+
+    while IFS=$'\t' read -r h_ts h_ev h_uid h_scope h_files h_threats h_dur h_res; do
+      [[ -n "$h_ts" && "$h_ts" != "TIMESTAMP_ISO" ]] || continue
+      [[ "$h_res" == "cancelled" || "$h_res" == "auto_cancelled_pause_timeout" ]] && continue
+      [[ "$h_files" =~ ^[0-9]+$ ]] || h_files=0
+      [[ "$h_threats" =~ ^[0-9]+$ ]] || h_threats=0
+      case "$h_ev" in
+        signatures)  fb_sig_ts="$h_ts";  fb_sig_files="$h_files";  fb_sig_th="$h_threats";  fb_sig_res="$h_res" ;;
+        fangfrisch)  fb_ff_ts="$h_ts";   fb_ff_files="$h_files";   fb_ff_th="$h_threats";   fb_ff_res="$h_res" ;;
+        incremental) fb_inc_ts="$h_ts";  fb_inc_files="$h_files";  fb_inc_th="$h_threats";  fb_inc_res="$h_res" ;;
+        full)        fb_full_ts="$h_ts"; fb_full_files="$h_files"; fb_full_th="$h_threats"; fb_full_res="$h_res" ;;
+        system)      fb_sys_ts="$h_ts";  fb_sys_files="$h_files";  fb_sys_th="$h_threats";  fb_sys_res="$h_res" ;;
+      esac
+    done < "$CG_HISTORY_FILE"
+
+    if [[ "$CG_MS_SIGNATURES_TS" == "never" && -n "$fb_sig_ts" ]]; then
+      h_ep="$(date -u -d "$fb_sig_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$h_ep" =~ ^[0-9]+$ ]] && (( h_ep > 0 )); then
+        _cg_milestone_set_vars "SIGNATURES" "$fb_sig_ts" "$h_ep" "$fb_sig_files" "$fb_sig_th" "$fb_sig_res"
+      fi
+    fi
+    if [[ "$CG_MS_FANGFRISCH_TS" == "never" && -n "$fb_ff_ts" ]]; then
+      h_ep="$(date -u -d "$fb_ff_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$h_ep" =~ ^[0-9]+$ ]] && (( h_ep > 0 )); then
+        _cg_milestone_set_vars "FANGFRISCH" "$fb_ff_ts" "$h_ep" "$fb_ff_files" "$fb_ff_th" "$fb_ff_res"
+      fi
+    fi
+    if [[ "$CG_MS_INCREMENTAL_TS" == "never" && -n "$fb_inc_ts" ]]; then
+      h_ep="$(date -u -d "$fb_inc_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$h_ep" =~ ^[0-9]+$ ]] && (( h_ep > 0 )); then
+        _cg_milestone_set_vars "INCREMENTAL" "$fb_inc_ts" "$h_ep" "$fb_inc_files" "$fb_inc_th" "$fb_inc_res"
+      fi
+    fi
+    if [[ "$CG_MS_FULL_TS" == "never" && -n "$fb_full_ts" ]]; then
+      h_ep="$(date -u -d "$fb_full_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$h_ep" =~ ^[0-9]+$ ]] && (( h_ep > 0 )); then
+        _cg_milestone_set_vars "FULL" "$fb_full_ts" "$h_ep" "$fb_full_files" "$fb_full_th" "$fb_full_res"
+      fi
+    fi
+    if [[ "$CG_MS_SYSTEM_TS" == "never" && -n "$fb_sys_ts" ]]; then
+      h_ep="$(date -u -d "$fb_sys_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$h_ep" =~ ^[0-9]+$ ]] && (( h_ep > 0 )); then
+        _cg_milestone_set_vars "SYSTEM" "$fb_sys_ts" "$h_ep" "$fb_sys_files" "$fb_sys_th" "$fb_sys_res"
+      fi
+    fi
+  fi
+
+  # Paso B.2: Fallbacks adicionales en disco (last_incremental.ts, last_scan.ts, bases ClamAV/Fangfrisch)
+  local ls_raw="" ls_ts="" ls_ep=0
+  if [[ -r "${CG_STATE_DIR}/last_scan.ts" && ! -L "${CG_STATE_DIR}/last_scan.ts" ]]; then
+    IFS= read -r ls_raw < "${CG_STATE_DIR}/last_scan.ts" || true
+    ls_raw="${ls_raw%$'\r'}"
+    ls_ts="${ls_raw%% *}"
+  fi
+
+  if [[ "$CG_MS_INCREMENTAL_TS" == "never" ]]; then
+    local inc_ts="" inc_ep=0
+    if [[ -r "${CG_STATE_DIR}/last_incremental.ts" && ! -L "${CG_STATE_DIR}/last_incremental.ts" ]]; then
+      IFS= read -r inc_ts < "${CG_STATE_DIR}/last_incremental.ts" || true
+      inc_ts="${inc_ts%$'\r'}"
+      inc_ep="$(date -u -d "$inc_ts" '+%s' 2>/dev/null || stat -c '%Y' "${CG_STATE_DIR}/last_incremental.ts" 2>/dev/null || echo 0)"
+      if [[ "$inc_ep" =~ ^[0-9]+$ ]] && (( inc_ep > 0 )); then
+        [[ -n "$inc_ts" ]] || inc_ts="$(date -u -d "@${inc_ep}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown")"
+        _cg_milestone_set_vars "INCREMENTAL" "$inc_ts" "$inc_ep" "0" "0" "clean"
+      fi
+    elif [[ "$ls_raw" == *"(incremental)" && -n "$ls_ts" ]]; then
+      ls_ep="$(date -u -d "$ls_ts" '+%s' 2>/dev/null || echo 0)"
+      if [[ "$ls_ep" =~ ^[0-9]+$ ]] && (( ls_ep > 0 )); then
+        _cg_milestone_set_vars "INCREMENTAL" "$ls_ts" "$ls_ep" "0" "0" "clean"
+      fi
+    fi
+  fi
+
+  if [[ "$CG_MS_FULL_TS" == "never" && "$ls_raw" == *"(full)" && -n "$ls_ts" ]]; then
+    ls_ep="$(date -u -d "$ls_ts" '+%s' 2>/dev/null || echo 0)"
+    if [[ "$ls_ep" =~ ^[0-9]+$ ]] && (( ls_ep > 0 )); then
+      _cg_milestone_set_vars "FULL" "$ls_ts" "$ls_ep" "0" "0" "clean"
+    fi
+  fi
+
+  if [[ "$CG_MS_SYSTEM_TS" == "never" && "$ls_raw" == *"(system)" && -n "$ls_ts" ]]; then
+    ls_ep="$(date -u -d "$ls_ts" '+%s' 2>/dev/null || echo 0)"
+    if [[ "$ls_ep" =~ ^[0-9]+$ ]] && (( ls_ep > 0 )); then
+      _cg_milestone_set_vars "SYSTEM" "$ls_ts" "$ls_ep" "0" "0" "clean"
+    fi
+  fi
+
+  if [[ "$CG_MS_SIGNATURES_TS" == "never" && -d "$CG_VAR_CLAMAV_DIR" && -r "$CG_VAR_CLAMAV_DIR" ]]; then
+    local f mtime newest_sig=0
+    shopt -s nullglob
+    for f in "${CG_VAR_CLAMAV_DIR}"/*.cvd "${CG_VAR_CLAMAV_DIR}"/*.cld; do
+      [[ -f "$f" ]] || continue
+      mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > newest_sig )); then
+        newest_sig="$mtime"
+      fi
+    done
+    shopt -u nullglob
+    if (( newest_sig > 0 )); then
+      local sig_iso
+      sig_iso="$(date -u -d "@${newest_sig}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown")"
+      _cg_milestone_set_vars "SIGNATURES" "$sig_iso" "$newest_sig" "0" "0" "updated"
+    fi
+  fi
+
+  if [[ "$CG_MS_FANGFRISCH_TS" == "never" ]]; then
+    local ff_ep=0 mtime f
+    if [[ -f "${CG_VAR_FANGFRISCH_DIR}/db.sqlite" ]]; then
+      mtime="$(stat -c '%Y' "${CG_VAR_FANGFRISCH_DIR}/db.sqlite" 2>/dev/null || echo 0)"
+      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > ff_ep )); then
+        ff_ep="$mtime"
+      fi
+    fi
+    if [[ -d "$CG_VAR_CLAMAV_DIR" && -r "$CG_VAR_CLAMAV_DIR" ]]; then
+      shopt -s nullglob
+      for f in \
+        "${CG_VAR_CLAMAV_DIR}"/*.ndb "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+        "${CG_VAR_CLAMAV_DIR}"/*.hdb "${CG_VAR_CLAMAV_DIR}"/*.msb \
+        "${CG_VAR_CLAMAV_DIR}"/*.cdb "${CG_VAR_CLAMAV_DIR}"/*.hsb; do
+        [[ -f "$f" ]] || continue
+        mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+        if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > ff_ep )); then
+          ff_ep="$mtime"
+        fi
+      done
+      shopt -u nullglob
+    fi
+    if (( ff_ep > 0 )); then
+      local ff_iso
+      ff_iso="$(date -u -d "@${ff_ep}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "unknown")"
+      _cg_milestone_set_vars "FANGFRISCH" "$ff_iso" "$ff_ep" "0" "0" "updated"
+    fi
+  fi
+
+  # Calcular age_minutes para cada clave con epoch válido
+  local ep_var age_m
+  for u in SIGNATURES FANGFRISCH INCREMENTAL FULL SYSTEM; do
+    ep_var="CG_MS_${u}_EPOCH"
+    if [[ "${!ep_var}" =~ ^[0-9]+$ ]] && (( ${!ep_var} > 0 )); then
+      age_m=$(( (now_epoch - ${!ep_var}) / 60 ))
+      if (( age_m < 0 )); then
+        age_m=0
+      fi
+      printf -v "CG_MS_${u}_AGE_MIN" '%s' "$age_m"
+    fi
   done
 }
