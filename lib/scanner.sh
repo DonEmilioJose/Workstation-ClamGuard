@@ -269,10 +269,11 @@ _cg_scanner_exec_ops_pkexec() {
     return 127
   fi
   local rc=0
-  pkexec "$ops_helper" "$@" || rc=$?
-  if (( rc == 126 || rc == 127 )) && [[ -z "${CG_ROOT_PREFIX:-}" ]]; then
-    cg_log_warn "Polkit rechazó la ejecución (rc=${rc}). Si actualizaste el repositorio recientemente, reinstala la política con: sudo ./bin/clamguard install --yes"
-  fi
+  local -a extra_flags=()
+  case "${1:-}" in
+    scan-*) extra_flags+=(--allow-rc1) ;;
+  esac
+  cg_exec_elevated "${extra_flags[@]}" ops "$ops_helper" "$@" || rc=$?
   return "$rc"
 }
 
@@ -874,7 +875,7 @@ cg_scan_path() {
       for t in "${targets[@]}"; do
         ops_args+=("$(cg_b64url_encode "$t")")
       done
-      pkexec "$ops_helper" "${ops_args[@]}"
+      cg_exec_elevated --allow-rc1 ops "$ops_helper" "${ops_args[@]}"
       return $?
     fi
     cg_require_root "scan path" || return 1
@@ -1257,7 +1258,7 @@ cg_self_test() {
   if ! cg_is_root; then
     local ops_helper=""
     if ops_helper="$(_cg_scanner_resolve_ops_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-      pkexec "$ops_helper" self-test
+      cg_exec_elevated ops "$ops_helper" self-test
       return $?
     fi
     cg_require_root "self-test" || return 1

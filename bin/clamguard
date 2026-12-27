@@ -393,8 +393,8 @@ cg_cmd_profile() {
         cg_profile_apply "auto"
       else
         local helper=""
-        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$helper" profile-apply "auto"
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+          cg_exec_elevated admin "$helper" profile-apply "auto"
         else
           cg_profile_apply "auto"
         fi
@@ -410,8 +410,8 @@ cg_cmd_profile() {
         cg_profile_apply "$target"
       else
         local helper=""
-        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$helper" profile-apply "$target"
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+          cg_exec_elevated admin "$helper" profile-apply "$target"
         else
           cg_profile_apply "$target"
         fi
@@ -441,8 +441,8 @@ cg_cmd_role() {
         cg_role_apply "$target"
       else
         local helper=""
-        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$helper" role-apply "$target"
+        if helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+          cg_exec_elevated admin "$helper" role-apply "$target"
         else
           cg_role_apply "$target"
         fi
@@ -582,7 +582,7 @@ cg_cmd_quarantine() {
     fi
     local adm_helper=""
     adm_helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-    pkexec "$adm_helper" "quarantine-list-all"
+    cg_exec_elevated admin "$adm_helper" "quarantine-list-all"
     return $?
   fi
 
@@ -595,15 +595,15 @@ cg_cmd_quarantine() {
       local helper=""
       if helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)"; then
         if [[ "$action" == "list" ]]; then
-          pkexec "$helper" "quarantine-list"
+          cg_exec_elevated ops "$helper" "quarantine-list"
         else
-          pkexec "$helper" "quarantine-${action}" "$target_qid"
+          cg_exec_elevated ops "$helper" "quarantine-${action}" "$target_qid"
         fi
       elif helper="$(_cg_resolve_pkexec_helper 2>/dev/null)"; then
         if [[ "$action" == "list" ]]; then
-          pkexec "$helper" "quarantine-list"
+          cg_exec_elevated user "$helper" "quarantine-list"
         else
-          pkexec "$helper" "quarantine-${action}" "$target_qid"
+          cg_exec_elevated user "$helper" "quarantine-${action}" "$target_qid"
         fi
       else
         cg_log_error "No se encontró el helper privilegiado 'clamguard-ops-pkexec' ni 'clamguard-pkexec'."
@@ -614,18 +614,18 @@ cg_cmd_quarantine() {
       local ops_helper=""
       ops_helper="$(_cg_resolve_ops_pkexec_helper)" || { cg_log_error "Helper clamguard-ops-pkexec no encontrado."; return 1; }
       if [[ -n "$target_qid" ]]; then
-        pkexec "$ops_helper" "quarantine-verify" "$target_qid"
+        cg_exec_elevated ops "$ops_helper" "quarantine-verify" "$target_qid"
       else
-        pkexec "$ops_helper" "quarantine-verify"
+        cg_exec_elevated ops "$ops_helper" "quarantine-verify"
       fi
       ;;
     purge)
       local adm_helper=""
       adm_helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
       if [[ -n "$older_days" ]]; then
-        pkexec "$adm_helper" "quarantine-purge" "$older_days"
+        cg_exec_elevated admin "$adm_helper" "quarantine-purge" "$older_days"
       else
-        pkexec "$adm_helper" "quarantine-purge"
+        cg_exec_elevated admin "$adm_helper" "quarantine-purge"
       fi
       ;;
     *)
@@ -696,17 +696,17 @@ cg_cmd_jobs() {
       if [[ "$target" != "all" ]]; then
         local ops_helper="" adm_helper="" rc=0
         if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$ops_helper" "job-${action}" "$target" || rc=$?
+          cg_exec_elevated --quiet-126 ops "$ops_helper" "job-${action}" "$target" || rc=$?
           if (( rc == 126 )) && adm_helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)"; then
-            pkexec "$adm_helper" "job-${action}-any" "$target"
+            cg_exec_elevated admin "$adm_helper" "job-${action}-any" "$target"
             return $?
           fi
           return "$rc"
         fi
       fi
       local adm_helper=""
-      if adm_helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-        pkexec "$adm_helper" "job-${action}-any" "$target"
+      if adm_helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+        cg_exec_elevated admin "$adm_helper" "job-${action}-any" "$target"
       else
         case "$action" in
           pause)  cg_job_pause "$target" --caller-uid "$my_uid" ;;
@@ -735,7 +735,7 @@ cg_cmd_signatures() {
       else
         local ops_helper=""
         if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$ops_helper" signatures-update
+          cg_exec_elevated ops "$ops_helper" signatures-update
         else
           cg_signatures_update "$@"
         fi
@@ -747,7 +747,7 @@ cg_cmd_signatures() {
       else
         local ops_helper=""
         if ops_helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
-          pkexec "$ops_helper" fangfrisch-sync
+          cg_exec_elevated ops "$ops_helper" fangfrisch-sync
         else
           cg_signatures_fangfrisch_sync "$@"
         fi
@@ -792,7 +792,7 @@ cg_cmd_pause() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" pause-set "$@"
+        cg_exec_elevated admin "$helper" pause-set "$@"
       fi
       ;;
     resume)
@@ -801,9 +801,9 @@ cg_cmd_pause() {
       else
         local helper=""
         if helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)"; then
-          pkexec "$helper" pause-resume "$@"
+          cg_exec_elevated ops "$helper" pause-resume "$@"
         elif helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)"; then
-          pkexec "$helper" pause-resume "$@"
+          cg_exec_elevated admin "$helper" pause-resume "$@"
         else
           cg_log_error "Helper Polkit para reanudar protección no encontrado."
           return 1
@@ -838,9 +838,9 @@ cg_cmd_whitelist() {
         b64_file="$(cg_b64url_encode "$filepath")"
         if [[ -n "$label" ]]; then
           b64_lbl="$(cg_b64url_encode "$label")"
-          pkexec "$helper" whitelist-add "$b64_file" "$b64_lbl"
+          cg_exec_elevated admin "$helper" whitelist-add "$b64_file" "$b64_lbl"
         else
-          pkexec "$helper" whitelist-add "$b64_file"
+          cg_exec_elevated admin "$helper" whitelist-add "$b64_file"
         fi
       fi
       ;;
@@ -850,7 +850,7 @@ cg_cmd_whitelist() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" whitelist-trust-qid "$@"
+        cg_exec_elevated admin "$helper" whitelist-trust-qid "$@"
       fi
       ;;
     remove)
@@ -859,7 +859,7 @@ cg_cmd_whitelist() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" whitelist-remove "$@"
+        cg_exec_elevated admin "$helper" whitelist-remove "$@"
       fi
       ;;
     *)
@@ -885,7 +885,7 @@ cg_cmd_paths() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" paths-sync
+        cg_exec_elevated admin "$helper" paths-sync
       fi
       ;;
     rt-preset)
@@ -894,7 +894,7 @@ cg_cmd_paths() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" paths-rt-preset "$@"
+        cg_exec_elevated admin "$helper" paths-rt-preset "$@"
       fi
       ;;
     rt-add|rt-remove|sched-add|sched-remove)
@@ -914,7 +914,7 @@ cg_cmd_paths() {
         local helper="" b64=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
         b64="$(cg_b64url_encode "$dir")"
-        pkexec "$helper" "paths-${action}" "$b64"
+        cg_exec_elevated admin "$helper" "paths-${action}" "$b64"
       fi
       ;;
     onaccess-max-mb)
@@ -923,7 +923,7 @@ cg_cmd_paths() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" paths-onaccess-max-mb "$@"
+        cg_exec_elevated admin "$helper" paths-onaccess-max-mb "$@"
       fi
       ;;
     *)
@@ -966,7 +966,7 @@ cg_cmd_exclusions() {
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
         b64_pat="$(cg_b64url_encode "$pat")"
         b64_lbl="$(cg_b64url_encode "$label")"
-        pkexec "$helper" exclusions-add "$scope" "$b64_pat" "$b64_lbl"
+        cg_exec_elevated admin "$helper" exclusions-add "$scope" "$b64_pat" "$b64_lbl"
       fi
       ;;
     remove)
@@ -975,7 +975,7 @@ cg_cmd_exclusions() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" exclusions-remove "$@"
+        cg_exec_elevated admin "$helper" exclusions-remove "$@"
       fi
       ;;
     toggle)
@@ -984,7 +984,7 @@ cg_cmd_exclusions() {
       else
         local helper=""
         helper="$(_cg_resolve_admin_pkexec_helper)" || { cg_log_error "Helper clamguard-admin-pkexec no encontrado."; return 1; }
-        pkexec "$helper" exclusions-toggle "$@"
+        cg_exec_elevated admin "$helper" exclusions-toggle "$@"
       fi
       ;;
     *)

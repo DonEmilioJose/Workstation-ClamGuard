@@ -159,8 +159,8 @@ cg_update_apply() {
     local helper=""
     if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
        && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
-       && command -v pkexec >/dev/null 2>&1; then
-      pkexec "$helper" self-update
+       && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+      cg_exec_elevated admin "$helper" self-update
       return $?
     fi
     cg_require_root "update" || return 1

@@ -11,6 +11,7 @@ CG_APP_NAME="Workstation-ClamGuard"
 CG_VERSION="${CG_VERSION:-1.0.0}"
 CG_LICENSE_SPDX="GPL-2.0-or-later"
 CG_REPO_URL="${CG_REPO_URL:-https://github.com/DonEmilioJose/Workstation-ClamGuard}"
+CG_ISSUES_URL="${CG_ISSUES_URL:-${CG_REPO_URL}/issues}"
 CG_REPO_GIT_URL="${CG_REPO_GIT_URL:-https://github.com/DonEmilioJose/Workstation-ClamGuard.git}"
 CG_REPO_BRANCH="${CG_REPO_BRANCH:-main}"
 CG_ROOT_PREFIX="${CG_ROOT_PREFIX:-}"
@@ -272,6 +273,250 @@ cg_require_root() {
     return 1
   fi
   return 0
+}
+
+# ------------------------------------------------------------------------------
+# Elevación resiliente Polkit/sudo y canalización de errores a GitHub (ADR-015)
+# ------------------------------------------------------------------------------
+cg_sanitize_error_msg() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || return 0
+
+  local home_dir="${HOME:-}"
+  printf '%s\n' "$raw" | awk -v h="$home_dir" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      low = tolower(line)
+      if (low ~ /this incident (has been|will be) reported\.?/) next
+      if (low ~ /este incidente (ha sido|será|sera) reportado\.?/) next
+      if (line ~ /^==== AUTHENTICATING FOR .* ====$/) next
+      if (line ~ /^==== AUTHENTICATION FAILED ====$/) next
+      if (line ~ /^Authenticating as: /) next
+      if (length(h) > 1) {
+        idx = index(line, h)
+        while (idx > 0) {
+          line = substr(line, 1, idx - 1) "~" substr(line, idx + length(h))
+          idx = index(line, h)
+        }
+      }
+      gsub(/\/home\/[^\/[:space:]:"'\'']+/, "~", line)
+      if (line ~ /^[[:space:]]*$/) {
+        if (!prev_blank && seen_any) {
+          print ""
+          prev_blank = 1
+        }
+        next
+      }
+      print line
+      seen_any = 1
+      prev_blank = 0
+    }
+  ' | sed -e 's/[[:space:]]*$//' | awk 'NF{p=1} p'
+}
+
+cg_recommend_github_issue() {
+  local action_label="${1:-operación}"
+  local rc="${2:-1}"
+  local raw_detail="${3:-}"
+  local ver="${CG_VERSION:-1.0.0}"
+  local commit="unknown"
+  local de="${CG_HW_DESKTOP:-${XDG_CURRENT_DESKTOP:-unknown}}"
+
+  if [[ -r "${CG_BUILD_INFO_FILE:-}" ]]; then
+    local b_ver="" b_com=""
+    b_ver="$(awk -F= '$1=="CG_BUILD_VERSION"{gsub(/"/,"",$2); print $2; exit}' "$CG_BUILD_INFO_FILE" 2>/dev/null || true)"
+    b_com="$(awk -F= '$1=="CG_BUILD_COMMIT"{gsub(/"/,"",$2); print $2; exit}' "$CG_BUILD_INFO_FILE" 2>/dev/null || true)"
+    [[ -n "$b_ver" ]] && ver="$b_ver"
+    [[ -n "$b_com" ]] && commit="${b_com:0:12}"
+  fi
+
+  local detail_one=""
+  if [[ -n "$raw_detail" ]]; then
+    detail_one="$(cg_sanitize_error_msg "$raw_detail" | tr '\n' ' ' | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //; s/ $//')"
+    if (( ${#detail_one} > 180 )); then
+      detail_one="${detail_one:0:177}..."
+    fi
+  fi
+
+  printf '%s[ℹ]%s Si el problema persiste, te recomendamos dejar un comentario en el repositorio oficial:\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}" >&2
+  printf '    %s\n' "${CG_ISSUES_URL}" >&2
+  if [[ -n "$detail_one" ]]; then
+    printf '    Diagnóstico: %s v%s (%s) | DE=%s | acción=%s | rc=%s | detalle=%s\n' \
+      "${CG_APP_NAME}" "$ver" "$commit" "$de" "$action_label" "$rc" "$detail_one" >&2
+  else
+    printf '    Diagnóstico: %s v%s (%s) | DE=%s | acción=%s | rc=%s\n' \
+      "${CG_APP_NAME}" "$ver" "$commit" "$de" "$action_label" "$rc" >&2
+  fi
+}
+
+cg_has_polkit_login_session() {
+  local cgroup_file="${CG_TEST_CGROUP_FILE:-/proc/self/cgroup}"
+  [[ -r "$cgroup_file" ]] || return 1
+  grep -Eq '/session-[^/]+\.scope([[:space:]]|$)' "$cgroup_file" 2>/dev/null
+}
+
+_cg_mktemp_err() {
+  local err_dir=""
+  if [[ -n "${HOME:-}" && -d "${HOME}" ]]; then
+    err_dir="${HOME%/}/.cache/clamguard/tmp"
+    mkdir -p "$err_dir" 2>/dev/null && chmod 0700 "$err_dir" 2>/dev/null || err_dir="/tmp"
+  else
+    err_dir="/tmp"
+  fi
+  mktemp "${err_dir}/pkerr.XXXXXX" 2>/dev/null || mktemp "/tmp/cg_pkerr.XXXXXX" 2>/dev/null || true
+}
+
+_cg_handle_elevated_failure() {
+  local tier="${1:-admin}"
+  local quiet_126="${2:-false}"
+  local action_name="${3:-operación}"
+  local rc="${4:-1}"
+  local raw_err="${5:-}"
+
+  if [[ "$quiet_126" == "true" && "$rc" -eq 126 ]]; then
+    return 126
+  fi
+
+  local clean_err=""
+  clean_err="$(cg_sanitize_error_msg "$raw_err")"
+
+  local is_polkit_session_bug="false"
+  if printf '%s' "$raw_err" | grep -qiE 'No session for cookie|No authentication agent found|polkit-agent-helper-1'; then
+    is_polkit_session_bug="true"
+  fi
+
+  local is_internal_helper_err="false"
+  if [[ "$clean_err" == *"[❌]"* ]]; then
+    is_internal_helper_err="true"
+  fi
+
+  if [[ "$is_polkit_session_bug" != "true" && "$is_internal_helper_err" != "true" ]]; then
+    if [[ "$rc" -eq 130 ]] \
+       || printf '%s' "$raw_err" | grep -qiE 'dismissed|cancelled|canceled|not authorized|authentication failed|authentication failure|incorrect password|not in the sudoers file|no está en el archivo sudoers|a password is required|sorry, try again' \
+       || [[ "$rc" -eq 126 ]]; then
+      cg_log_warn "Autenticación cancelada o no autorizada. No se aplicaron cambios."
+      return "$rc"
+    fi
+  fi
+
+  if [[ -n "$clean_err" ]]; then
+    if [[ "$clean_err" == *"[❌]"* ]]; then
+      printf '%s\n' "$clean_err" >&2
+    else
+      cg_log_error "$clean_err"
+    fi
+  fi
+  cg_recommend_github_issue "$action_name" "$rc" "$clean_err"
+  return "$rc"
+}
+
+_cg_run_sudo_helper() {
+  local quiet_126="${1:-false}"
+  local allow_rc1="${2:-false}"
+  local helper_path="${3:-}"
+  local action_name="${4:-}"
+  shift 4 || true
+
+  local -a env_args=("PKEXEC_UID=${EUID:-$(id -u)}")
+  [[ -n "${CG_ROOT_PREFIX:-}" ]] && env_args+=("CG_ROOT_PREFIX=${CG_ROOT_PREFIX}")
+  [[ -n "${CG_ALLOW_NONROOT_SANDBOX:-}" ]] && env_args+=("CG_ALLOW_NONROOT_SANDBOX=${CG_ALLOW_NONROOT_SANDBOX}")
+
+  local err_tmp="" rc=0 raw_err=""
+  err_tmp="$(_cg_mktemp_err)"
+  if [[ -n "$err_tmp" ]]; then
+    sudo env "${env_args[@]}" "$helper_path" "$action_name" "$@" 2>"$err_tmp" || rc=$?
+    raw_err="$(cat "$err_tmp" 2>/dev/null || true)"
+    rm -f "$err_tmp" 2>/dev/null || true
+  else
+    sudo env "${env_args[@]}" "$helper_path" "$action_name" "$@" || rc=$?
+  fi
+
+  if [[ "$rc" -eq 0 || ( "$allow_rc1" == "true" && "$rc" -eq 1 ) ]]; then
+    if [[ -n "$raw_err" ]]; then
+      local clean_ok_err=""
+      clean_ok_err="$(cg_sanitize_error_msg "$raw_err")"
+      [[ -n "$clean_ok_err" ]] && printf '%s\n' "$clean_ok_err" >&2
+    fi
+    return "$rc"
+  fi
+
+  _cg_handle_elevated_failure "sudo" "$quiet_126" "$action_name" "$rc" "$raw_err"
+  return "$rc"
+}
+
+cg_exec_elevated() {
+  local quiet_126="false"
+  local allow_rc1="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --quiet-126) quiet_126="true"; shift ;;
+      --allow-rc1) allow_rc1="true"; shift ;;
+      *) break ;;
+    esac
+  done
+
+  local tier="${1:-admin}"
+  local helper_path="${2:-}"
+  local action_name="${3:-}"
+  shift 3 || true
+
+  local is_tty="false"
+  if [[ ( -t 0 && -t 1 ) || "${CG_TEST_FORCE_TTY:-0}" == "1" ]]; then
+    is_tty="true"
+  fi
+
+  # Detección preventiva: en terminales interactivas sin session-*.scope (ej. gnome-terminal/VTE),
+  # evitar doble contraseña pasando directamente a sudo para acciones que requieren autenticación.
+  if [[ "$tier" == "admin" || "$tier" == "user" ]] \
+     && [[ "$is_tty" == "true" ]] \
+     && command -v sudo >/dev/null 2>&1 \
+     && [[ -z "${CG_ROOT_PREFIX:-}" || "${CG_TEST_POLKIT_SESSION_MODE:-0}" == "1" ]] \
+     && ! cg_has_polkit_login_session; then
+    _cg_run_sudo_helper "$quiet_126" "$allow_rc1" "$helper_path" "$action_name" "$@"
+    return $?
+  fi
+
+  if ! command -v pkexec >/dev/null 2>&1; then
+    if [[ "$is_tty" == "true" || "${CG_TEST_ALLOW_SUDO_FALLBACK:-0}" == "1" ]] && command -v sudo >/dev/null 2>&1; then
+      _cg_run_sudo_helper "$quiet_126" "$allow_rc1" "$helper_path" "$action_name" "$@"
+      return $?
+    fi
+    cg_log_error "No se encontró 'pkexec' en PATH para ejecutar '${action_name}'."
+    cg_recommend_github_issue "$action_name" "127" "pkexec no disponible en PATH"
+    return 127
+  fi
+
+  local err_tmp="" rc=0 raw_err=""
+  err_tmp="$(_cg_mktemp_err)"
+  if [[ -n "$err_tmp" ]]; then
+    pkexec "$helper_path" "$action_name" "$@" 2>"$err_tmp" || rc=$?
+    raw_err="$(cat "$err_tmp" 2>/dev/null || true)"
+    rm -f "$err_tmp" 2>/dev/null || true
+  else
+    pkexec "$helper_path" "$action_name" "$@" || rc=$?
+  fi
+
+  if [[ "$rc" -eq 0 || ( "$allow_rc1" == "true" && "$rc" -eq 1 ) ]]; then
+    if [[ -n "$raw_err" ]]; then
+      local clean_ok_err=""
+      clean_ok_err="$(cg_sanitize_error_msg "$raw_err")"
+      [[ -n "$clean_ok_err" ]] && printf '%s\n' "$clean_ok_err" >&2
+    fi
+    return "$rc"
+  fi
+
+  # Fallback reactivo a sudo si Polkit falla por falta de sesión o agente
+  if printf '%s' "$raw_err" | grep -qiE 'No session for cookie|No authentication agent found|polkit-agent-helper-1'; then
+    if [[ "$is_tty" == "true" || "${CG_TEST_ALLOW_SUDO_FALLBACK:-0}" == "1" ]] && command -v sudo >/dev/null 2>&1; then
+      cg_log_info "Sesión Polkit no disponible en esta terminal; autenticando mediante sudo..."
+      _cg_run_sudo_helper "$quiet_126" "$allow_rc1" "$helper_path" "$action_name" "$@"
+      return $?
+    fi
+  fi
+
+  _cg_handle_elevated_failure "$tier" "$quiet_126" "$action_name" "$rc" "$raw_err"
+  return "$rc"
 }
 
 # ------------------------------------------------------------------------------

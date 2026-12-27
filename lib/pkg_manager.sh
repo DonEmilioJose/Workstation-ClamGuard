@@ -366,7 +366,7 @@ _cg_pkg_list_graphical_sessions() {
       fi
 
       seen_uids="${seen_uids}${uid} "
-      printf '%s\t%s\t%s\t%s\n' "$uid" "$user" "$sdisp" "$stype"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$uid" "$user" "$sdisp" "$stype" "$sid"
     done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
   fi
 
@@ -376,7 +376,7 @@ _cg_pkg_list_graphical_sessions() {
       if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" || -S "/run/user/${SUDO_UID}/wayland-0" || -S "/tmp/.X11-unix/X0" ]]; then
         local fb_type="x11"
         [[ -n "${WAYLAND_DISPLAY:-}" || -S "/run/user/${SUDO_UID}/wayland-0" ]] && fb_type="wayland"
-        printf '%s\t%s\t%s\t%s\n' "$SUDO_UID" "$SUDO_USER" "${DISPLAY:-:0}" "$fb_type"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$SUDO_UID" "$SUDO_USER" "${DISPLAY:-:0}" "$fb_type" "${XDG_SESSION_ID:-}"
       fi
     fi
   fi
@@ -391,8 +391,8 @@ _cg_pkg_stop_active_trays() {
     return 0
   fi
 
-  local uid user sdisp stype rt_dir lock_f cc_flag tpid
-  while IFS=$'\t' read -r uid user sdisp stype; do
+  local uid user sdisp stype sid rt_dir lock_f cc_flag tpid
+  while IFS=$'\t' read -r uid user sdisp stype sid; do
     [[ -n "$uid" && -n "$user" ]] || continue
     rt_dir="${prefix}/run/user/${uid}"
     lock_f="${rt_dir}/clamguard-tray-${uid}.lock"
@@ -436,8 +436,8 @@ _cg_pkg_start_active_trays() {
     return 0
   fi
 
-  local uid user sdisp stype reopen_cc uhome xdg_rt dbus_addr disp wdisp xauth spid env_dump
-  while IFS=$'\t' read -r uid user sdisp stype; do
+  local uid user sdisp stype sid reopen_cc uhome xdg_rt dbus_addr disp wdisp xauth spid env_dump
+  while IFS=$'\t' read -r uid user sdisp stype sid; do
     [[ -n "$uid" && -n "$user" ]] || continue
 
     reopen_cc=""
@@ -499,10 +499,32 @@ _cg_pkg_start_active_trays() {
         HOME="$uhome" USER="$user" LOGNAME="$user" \
         XDG_RUNTIME_DIR="$xdg_rt" \
         DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
+        ${sid:+XDG_SESSION_ID="$sid"} \
         ${disp:+DISPLAY="$disp"} \
         ${wdisp:+WAYLAND_DISPLAY="$wdisp"} \
         ${xauth:+XAUTHORITY="$xauth"} \
         "${tray_cmd[@]}" >/dev/null 2>&1 || true
+
+      # Asociar el demonio de bandeja al cgroup session-<sid>.scope para que polkitd
+      # reconozca al agente gráfico nativo de la sesión (Cinnamon/MATE/XFCE/GNOME).
+      if [[ -z "$prefix" && "${EUID:-$(id -u)}" -eq 0 && -n "$sid" ]]; then
+        local cg_procs="/sys/fs/cgroup/user.slice/user-${uid}.slice/session-${sid}.scope/cgroup.procs"
+        local tray_lock="${xdg_rt}/clamguard-tray-${uid}.lock"
+        if [[ -w "$cg_procs" ]]; then
+          local _wait_i=0 new_tpid=""
+          while (( _wait_i < 6 )); do
+            if [[ -r "$tray_lock" ]]; then
+              new_tpid="$(tr -cd '0-9' < "$tray_lock" 2>/dev/null || true)"
+              [[ -n "$new_tpid" ]] && break
+            fi
+            sleep 0.08
+            _wait_i=$((_wait_i + 1))
+          done
+          if [[ -n "$new_tpid" ]] && kill -0 "$new_tpid" 2>/dev/null; then
+            printf '%s\n' "$new_tpid" > "$cg_procs" 2>/dev/null || true
+          fi
+        fi
+      fi
       cg_log_ok "Aplicación gráfica iniciada para sesión '${user}'${reopen_cc:+ (Centro de Control reabierto)}."
     fi
   done < <(_cg_pkg_list_graphical_sessions)

@@ -4,7 +4,7 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>Workstation-ClamGuard</vendor>
-  <vendor_url>https://github.com/Workstation-ClamGuard</vendor_url>
+  <vendor_url>https://github.com/DonEmilioJose/Workstation-ClamGuard</vendor_url>
 
   <action id="org.clamguard.ops">
     <description>Run defensive Workstation-ClamGuard operations (updates, scans, own quarantine listing and own job control)</description>

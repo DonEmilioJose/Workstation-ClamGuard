@@ -31,6 +31,9 @@ if [[ -n "${PKEXEC_UID:-}" ]]; then
     exit 126
   fi
   CALLER_UID="$PKEXEC_UID"
+elif [[ "$CURRENT_EUID" -eq 0 && -n "${SUDO_UID:-}" && "${SUDO_UID}" =~ ^[0-9]+$ ]]; then
+  PKEXEC_UID="${SUDO_UID}"
+  CALLER_UID="$SUDO_UID"
 else
   if [[ "$CURRENT_EUID" -ne 0 ]]; then
     printf '[❌] clamguard-ops-pkexec: PKEXEC_UID ausente.\n' >&2

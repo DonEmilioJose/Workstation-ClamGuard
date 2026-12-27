@@ -14,6 +14,7 @@ import calendar
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -29,15 +30,17 @@ from pathlib import Path
 HAS_GI = False
 HAS_XAPP = False
 HAS_AYATANA = False
-GLib = Gio = GObject = Gtk = GdkPixbuf = Pango = XApp = AyatanaAppIndicator3 = None
+GLib = Gio = GObject = Gdk = Gtk = GdkPixbuf = Pango = XApp = AyatanaAppIndicator3 = None
 
 try:
     import gi
 
     gi.require_version("GLib", "2.0")
     gi.require_version("Gio", "2.0")
+    gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gdk as _Gdk
     from gi.repository import GdkPixbuf as _GdkPixbuf
     from gi.repository import Gio as _Gio
     from gi.repository import GLib as _GLib
@@ -45,10 +48,11 @@ try:
     from gi.repository import Gtk as _Gtk
     from gi.repository import Pango as _Pango
 
-    GLib, Gio, GObject, Gtk, GdkPixbuf, Pango = (
+    GLib, Gio, GObject, Gdk, Gtk, GdkPixbuf, Pango = (
         _GLib,
         _Gio,
         _GObject,
+        _Gdk,
         _Gtk,
         _GdkPixbuf,
         _Pango,
@@ -76,6 +80,16 @@ except (ImportError, ValueError):
     HAS_GI = False
 
 
+REPO_URL = "https://github.com/DonEmilioJose/Workstation-ClamGuard"
+ISSUES_URL = f"{REPO_URL}/issues"
+ASKPASS_PROMPT_MARKER = "[clamguard-askpass] "
+INCIDENT_REPORTED_RE = re.compile(
+    r"(?i)^\s*(this incident (has been|will be) reported\.?|este incidente (ha sido|ser[áa]) reportado\.?)\s*$"
+)
+POLKIT_NOISE_RE = re.compile(
+    r"^\s*(====\s*AUTHENTICAT(?:ING FOR .*|ION FAILED)\s*====|Authenticating as:\s+.*)$"
+)
+HOME_PATH_RE = re.compile(r"/home/[^/\s:'\"]+")
 SVG_STATES = ("active", "scanning", "paused", "warning", "threat")
 NON_SCAN_HISTORY_EVENTS = frozenset(
     {
@@ -851,6 +865,179 @@ def build_user_pkexec_command(paths: GuardPaths, *args: str) -> list:
     return ["pkexec", paths.user_pkexec_bin, *args]
 
 
+def sanitize_error_text(raw: str) -> str:
+    if not raw:
+        return ""
+    home_str = str(Path.home())
+    cleaned = []
+    for line in str(raw).splitlines():
+        s = line.rstrip("\r")
+        if INCIDENT_REPORTED_RE.match(s) or POLKIT_NOISE_RE.match(s):
+            continue
+        if len(home_str) > 1 and home_str in s:
+            s = s.replace(home_str, "~")
+        s = HOME_PATH_RE.sub("~", s)
+        if not s.strip():
+            if cleaned and cleaned[-1] != "":
+                cleaned.append("")
+            continue
+        cleaned.append(s.rstrip())
+    while cleaned and cleaned[-1] == "":
+        cleaned.pop()
+    return "\n".join(cleaned)
+
+
+def classify_elevation_failure(rc: int, err: str) -> str:
+    low = (err or "").lower()
+    if rc in (126, 127) and (
+        "no session for cookie" in low
+        or "no authentication agent found" in low
+        or "polkit-agent-helper-1" in low
+    ):
+        return "polkit_no_session"
+    if "[❌]" in (err or ""):
+        return "unexpected_error"
+    if (
+        rc == 130
+        or "dismissed" in low
+        or "no password was provided" in low
+        or "[clamguard-askpass-cancelled]" in low
+        or (rc == 126 and not (err or "").strip())
+    ):
+        return "user_cancelled"
+    if (
+        "authentication failure" in low
+        or "authentication failed" in low
+        or "incorrect password" in low
+        or "sorry, try again" in low
+        or "not in the sudoers file" in low
+        or "no está en el archivo sudoers" in low
+        or "a password is required" in low
+        or (rc in (126, 127) and "not authorized" in low)
+    ):
+        return "auth_denied"
+    return "unexpected_error"
+
+
+def read_build_metadata(paths: GuardPaths) -> tuple:
+    ver = "1.0.0"
+    commit = "unknown"
+    candidates = (
+        Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
+        Path("/usr/local/share/clamguard/BUILD_INFO"),
+    )
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                for ln in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("CG_BUILD_VERSION="):
+                        ver = ln.split("=", 1)[1].strip().strip('"') or ver
+                    elif ln.startswith("CG_BUILD_COMMIT="):
+                        commit = (ln.split("=", 1)[1].strip().strip('"') or commit)[:12]
+                break
+            except OSError:
+                pass
+    return ver, commit
+
+
+def format_diagnostic_report(
+    paths: GuardPaths, action: str = "", rc=None, detail: str = ""
+) -> str:
+    ver, commit = read_build_metadata(paths)
+    de = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "desconocido"
+    sess_type = os.environ.get("XDG_SESSION_TYPE") or "x11/wayland"
+    lines = [
+        f"Aplicación: Workstation-ClamGuard v{ver} ({commit})",
+        f"Entorno: {de} ({sess_type})",
+    ]
+    if action:
+        lines.append(f"Acción: {action}")
+    if rc is not None:
+        lines.append(f"Código de salida: {rc}")
+    clean_detail = sanitize_error_text(detail)
+    if clean_detail:
+        one_line = re.sub(r"\s+", " ", clean_detail).strip()
+        if len(one_line) > 220:
+            one_line = one_line[:217] + "..."
+        lines.append(f"Detalle: {one_line}")
+    return "\n".join(lines)
+
+
+def build_sudo_askpass_command(paths: GuardPaths, pkexec_cmd: list) -> tuple:
+    helper_and_args = pkexec_cmd[1:] if pkexec_cmd and pkexec_cmd[0] == "pkexec" else list(pkexec_cmd)
+    env_pairs = [f"PKEXEC_UID={os.getuid()}"]
+    if os.environ.get("CG_ROOT_PREFIX"):
+        env_pairs.append(f"CG_ROOT_PREFIX={os.environ['CG_ROOT_PREFIX']}")
+    if os.environ.get("CG_ALLOW_NONROOT_SANDBOX"):
+        env_pairs.append(f"CG_ALLOW_NONROOT_SANDBOX={os.environ['CG_ALLOW_NONROOT_SANDBOX']}")
+    argv = [
+        "sudo",
+        "-A",
+        "-p",
+        ASKPASS_PROMPT_MARKER,
+        "env",
+        *env_pairs,
+        *helper_and_args,
+    ]
+    env = dict(os.environ)
+    env["SUDO_ASKPASS"] = str(Path(__file__).resolve())
+    return argv, env
+
+
+def run_askpass_dialog(paths: GuardPaths, prompt_text: str = "") -> int:
+    if not HAS_GI:
+        return 1
+    ok, _ = Gtk.init_check(None)
+    if not ok:
+        return 1
+    dlg = Gtk.Dialog(
+        title="Autenticación de administrador — Workstation-ClamGuard",
+        flags=Gtk.DialogFlags.MODAL,
+    )
+    dlg.set_default_size(430, 150)
+    dlg.set_position(Gtk.WindowPosition.CENTER)
+    icon_path = compute_icon_path(paths.icons_dir, "active", "color")
+    if os.path.isfile(icon_path):
+        try:
+            dlg.set_icon_from_file(icon_path)
+        except Exception:
+            pass
+    dlg.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+    btn_ok = dlg.add_button("Autenticar", Gtk.ResponseType.OK)
+    btn_ok.set_can_default(True)
+    dlg.set_default_response(Gtk.ResponseType.OK)
+
+    box = dlg.get_content_area()
+    box.set_border_width(12)
+    box.set_spacing(8)
+    lbl = Gtk.Label(
+        label=(
+            "El agente Polkit no está disponible en esta sesión.\n"
+            "Introduce tu contraseña de administrador (sudo) para continuar:"
+        ),
+        xalign=0.0,
+    )
+    lbl.set_line_wrap(True)
+    box.pack_start(lbl, False, False, 0)
+
+    entry = Gtk.Entry()
+    entry.set_visibility(False)
+    entry.set_activates_default(True)
+    entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+    box.pack_start(entry, False, False, 0)
+
+    dlg.show_all()
+    entry.grab_focus()
+    resp = dlg.run()
+    pw = entry.get_text()
+    dlg.destroy()
+    if resp == Gtk.ResponseType.OK:
+        sys.stdout.write(pw + "\n")
+        sys.stdout.flush()
+        return 0
+    return 1
+
+
 # ------------------------------------------------------------------------------
 # Helpers de Rutas Real-Time/Programadas y Exclusiones Persistentes (ADR-008)
 # ------------------------------------------------------------------------------
@@ -1213,6 +1400,28 @@ def run_self_check(paths: GuardPaths) -> int:
             if "/" in arg or "*" in arg or ".." in arg:
                 errors.append(f"Argumento Polkit inseguro en {sc}")
 
+    # Validar sanitización de errores, clasificación Polkit/sudo y URL GitHub (ADR-015)
+    sanitized_test = sanitize_error_text("Error real\n\nThis incident has been reported.\n")
+    if "incident" in sanitized_test.lower():
+        errors.append("sanitize_error_text no eliminó 'This incident has been reported.'")
+    if (
+        classify_elevation_failure(
+            127,
+            "polkit-agent-helper-1: error response to PolicyKit daemon: GDBus.Error:org.freedesktop.PolicyKit1.Error.Failed: No session for cookie",
+        )
+        != "polkit_no_session"
+    ):
+        errors.append("classify_elevation_failure no detectó polkit_no_session")
+    if (
+        classify_elevation_failure(
+            126, "Error executing command as another user: Request dismissed"
+        )
+        != "user_cancelled"
+    ):
+        errors.append("classify_elevation_failure no detectó user_cancelled")
+    if ISSUES_URL != "https://github.com/DonEmilioJose/Workstation-ClamGuard/issues":
+        errors.append(f"ISSUES_URL inesperado: {ISSUES_URL}")
+
     report = {
         "ok": len(errors) == 0,
         "tray_backend": tray_backend,
@@ -1231,13 +1440,14 @@ def run_self_check(paths: GuardPaths) -> int:
 # ------------------------------------------------------------------------------
 # Ejecutor asíncrono no-bloqueante para GTK3
 # ------------------------------------------------------------------------------
-def run_async_command(argv: list, on_done=None):
+def run_async_command(argv: list, on_done=None, env: dict = None):
     try:
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
     except OSError as exc:
         if on_done:
@@ -1930,13 +2140,13 @@ class ControlCenterWindow:
             self.lbl_role_exclusions.set_text(f"Rol '{rname}': (sin exclusiones de caché — política estricta)")
 
     def _run_paths_admin_cmd(self, cmd: list):
-        def _done(rc, _out, err):
-            self.app.refresh_ui(refresh_status=True)
-            self.reload_paths_exclusions()
-            if rc not in (0, 126, 127):
-                self.app.show_error("Error aplicando cambio de rutas/exclusiones", err.strip() or f"Código {rc}", parent=self.window)
-
-        run_async_command(cmd, on_done=_done)
+        action_name = cmd[2] if len(cmd) > 2 else "paths/exclusions"
+        self.app.run_elevated_command(
+            cmd,
+            action_label=action_name,
+            parent=self.window,
+            on_final=self.reload_paths_exclusions,
+        )
 
     def _on_apply_rt_preset(self, _btn):
         preset = self.cmb_rt_preset.get_active_id() or "ingress"
@@ -2720,15 +2930,108 @@ class TrayApplication:
         dlg.run()
         dlg.destroy()
 
-    def show_error(self, title: str, message: str, parent=None):
-        dlg = Gtk.MessageDialog(
-            transient_for=parent,
-            flags=0,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.OK,
-            text=title,
+    def show_error(
+        self,
+        title: str,
+        message: str,
+        parent=None,
+        *,
+        action: str = "",
+        rc=None,
+        suggest_report: bool = True,
+    ):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+        clean_msg = sanitize_error_text(message) or (f"Código de salida {rc}" if rc is not None else "Error inesperado.")
+
+        if not suggest_report:
+            dlg = Gtk.MessageDialog(
+                transient_for=parent_win,
+                flags=0,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.OK,
+                text=title,
+            )
+            dlg.format_secondary_text(clean_msg)
+            dlg.run()
+            dlg.destroy()
+            return
+
+        diag_text = format_diagnostic_report(
+            self.paths, action=action, rc=rc, detail=clean_msg
         )
-        dlg.format_secondary_text(message)
+        dlg = Gtk.Dialog(title=title, transient_for=parent_win, flags=Gtk.DialogFlags.MODAL)
+        dlg.set_default_size(540, 290)
+        dlg.add_button("Cerrar", Gtk.ResponseType.CLOSE)
+
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(10)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        img = Gtk.Image.new_from_icon_name("dialog-error", Gtk.IconSize.DIALOG)
+        hdr.pack_start(img, False, False, 0)
+        txt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        lbl_title = Gtk.Label(xalign=0.0)
+        lbl_title.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+        lbl_title.set_line_wrap(True)
+        lbl_msg = Gtk.Label(label=clean_msg, xalign=0.0)
+        lbl_msg.set_line_wrap(True)
+        lbl_msg.set_selectable(True)
+        txt_box.pack_start(lbl_title, False, False, 0)
+        txt_box.pack_start(lbl_msg, False, False, 0)
+        hdr.pack_start(txt_box, True, True, 0)
+        box.pack_start(hdr, False, False, 0)
+
+        lbl_hint = Gtk.Label(
+            label=(
+                "Si el problema persiste, te recomendamos dejar un comentario o abrir un Issue "
+                "en el repositorio oficial de GitHub adjuntando el diagnóstico:"
+            ),
+            xalign=0.0,
+        )
+        lbl_hint.set_line_wrap(True)
+        box.pack_start(lbl_hint, False, False, 0)
+
+        link_btn = Gtk.LinkButton.new_with_label(ISSUES_URL, ISSUES_URL)
+        link_btn.set_halign(Gtk.Align.START)
+        box.pack_start(link_btn, False, False, 0)
+
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.get_buffer().set_text(diag_text)
+        sw = Gtk.ScrolledWindow()
+        sw.set_min_content_height(96)
+        sw.set_shadow_type(Gtk.ShadowType.IN)
+        sw.add(tv)
+        box.pack_start(sw, True, True, 0)
+
+        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_copy = Gtk.Button(label="Copiar detalles")
+        btn_open = Gtk.Button(label="Abrir GitHub Issues")
+
+        def _on_copy(_b):
+            clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clip.set_text(f"{diag_text}\nRepositorio: {ISSUES_URL}\n", -1)
+            btn_copy.set_label("✔ Detalles copiados")
+
+        def _on_open(_b):
+            try:
+                Gio.AppInfo.launch_default_for_uri(ISSUES_URL, None)
+            except Exception:
+                try:
+                    subprocess.Popen(["xdg-open", ISSUES_URL], start_new_session=True)
+                except OSError:
+                    pass
+
+        btn_copy.connect("clicked", _on_copy)
+        btn_open.connect("clicked", _on_open)
+        action_row.pack_start(btn_copy, False, False, 0)
+        action_row.pack_start(btn_open, False, False, 0)
+        box.pack_start(action_row, False, False, 0)
+
+        dlg.show_all()
         dlg.run()
         dlg.destroy()
 
@@ -2770,39 +3073,113 @@ class TrayApplication:
                 return
         self.run_admin_action("pause-set", scope, duration)
 
-    def run_admin_action(self, *args: str, on_success=None):
+    def run_elevated_command(
+        self,
+        cmd: list,
+        *,
+        action_label: str,
+        parent=None,
+        on_success=None,
+        allow_rc1: bool = False,
+        on_final=None,
+        refresh_status: bool = True,
+    ):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+
+        def _handle_result(rc, _out, err, used_sudo_fallback: bool):
+            self.refresh_ui(refresh_status=refresh_status)
+            if rc == 0 or (allow_rc1 and rc == 1):
+                if on_success:
+                    on_success()
+                if on_final:
+                    on_final()
+                return
+
+            kind = classify_elevation_failure(rc, err)
+            if (
+                not used_sudo_fallback
+                and kind == "polkit_no_session"
+                and cmd
+                and cmd[0] == "pkexec"
+                and shutil.which("sudo")
+            ):
+                sudo_argv, sudo_env = build_sudo_askpass_command(self.paths, cmd)
+                run_async_command(
+                    sudo_argv,
+                    on_done=lambda s_rc, s_out, s_err: _handle_result(
+                        s_rc, s_out, s_err, True
+                    ),
+                    env=sudo_env,
+                )
+                return
+
+            if on_final:
+                on_final()
+
+            if kind == "user_cancelled":
+                return
+            if kind == "auth_denied":
+                self.show_error(
+                    "No se pudo completar la autenticación",
+                    "La contraseña no es válida o tu cuenta no tiene permisos de administrador (sudo).",
+                    parent=parent_win,
+                    action=action_label,
+                    rc=rc,
+                    suggest_report=False,
+                )
+                return
+
+            self.show_error(
+                f"Error al ejecutar {action_label}",
+                err.strip() or f"Código de salida {rc}",
+                parent=parent_win,
+                action=action_label,
+                rc=rc,
+                suggest_report=True,
+            )
+
+        run_async_command(
+            cmd,
+            on_done=lambda rc, out, err: _handle_result(rc, out, err, False),
+        )
+
+    def run_admin_action(self, *args: str, on_success=None, parent=None):
         cmd = build_admin_command(self.paths, *args)
+        self.run_elevated_command(
+            cmd,
+            action_label=args[0] if args else "acción administrativa",
+            parent=parent,
+            on_success=on_success,
+            refresh_status=True,
+        )
 
-        def _done(rc, _out, err):
-            self.refresh_ui(refresh_status=True)
-            if rc == 0:
-                if on_success:
-                    on_success()
-            elif rc not in (126, 127):
-                self.show_error(f"Error al ejecutar {args[0]}", err.strip() or f"Código de salida {rc}")
-
-        run_async_command(cmd, on_done=_done)
-
-    def run_ops_action(self, *args: str, label: str = "", on_success=None):
+    def run_ops_action(self, *args: str, label: str = "", on_success=None, parent=None):
         cmd = build_ops_command(self.paths, *args)
-
-        def _done(rc, _out, err):
-            self.refresh_ui(refresh_status=True)
-            if rc == 0:
-                if on_success:
-                    on_success()
-            elif rc not in (126, 127, 130):
-                self.show_error(f"Error al ejecutar {label or args[0]}", err.strip() or f"Código de salida {rc}")
-
-        run_async_command(cmd, on_done=_done)
+        allow_rc1 = bool(args and args[0].startswith("scan-"))
+        self.run_elevated_command(
+            cmd,
+            action_label=label or (args[0] if args else "operación"),
+            parent=parent,
+            on_success=on_success,
+            allow_rc1=allow_rc1,
+            refresh_status=True,
+        )
 
     def control_job(self, action: str, job: dict):
         cmd = build_job_control_command(self.paths, action, job)
-        run_async_command(cmd, on_done=lambda rc, o, e: self.refresh_ui(refresh_status=False))
+        self.run_elevated_command(
+            cmd,
+            action_label=f"job-{action}",
+            refresh_status=False,
+        )
 
     def cancel_active_scan(self):
         cmd = build_cancel_command(self.paths, self.current_snapshot.get("activity", {}))
-        run_async_command(cmd, on_done=lambda rc, o, e: self.refresh_ui(refresh_status=False))
+        self.run_elevated_command(
+            cmd,
+            action_label="cancelar escaneo",
+            refresh_status=False,
+        )
 
     def prompt_scan_path(self, folder: bool = False, parent=None):
         action = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
@@ -2818,7 +3195,7 @@ class TrayApplication:
     def prompt_scan_device(self, parent=None):
         devices = fetch_mounted_devices(self.paths)
         if not devices:
-            self.show_error(
+            self.show_info(
                 "Sin dispositivos montados",
                 "No se detectaron unidades extraíbles ni particiones montadas en /media, /run/media o /mnt.",
                 parent=parent,
@@ -2879,12 +3256,12 @@ class TrayApplication:
             cmd.append("--light-parallel")
         cmd.append(target)
 
-        def _done(rc, _out, err):
-            self.refresh_ui(refresh_status=False)
-            if rc not in (0, 1, 126, 127, 130):
-                self.show_error("Error al escanear ruta", err.strip() or f"Código de salida {rc}")
-
-        run_async_command(cmd, on_done=_done)
+        self.run_elevated_command(
+            cmd,
+            action_label="escanear ruta",
+            allow_rc1=True,
+            refresh_status=False,
+        )
 
     def launch_scan_device(self, target: str):
         args = ["scan-device"]
@@ -2928,6 +3305,10 @@ def acquire_single_instance(paths: GuardPaths, open_cc: bool):
 
 
 def main(argv=None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_argv) == 1 and raw_argv[0] == ASKPASS_PROMPT_MARKER:
+        return run_askpass_dialog(GuardPaths(), raw_argv[0])
+
     parser = argparse.ArgumentParser(
         prog="clamguard-tray",
         description="Applet de bandeja y Centro de Control GTK3 para Workstation-ClamGuard",
@@ -2939,9 +3320,13 @@ def main(argv=None) -> int:
     parser.add_argument("--test-path", metavar="RUTA", help="Ejecuta el verificador dry-run de rutas por motor en JSON y sale")
     parser.add_argument("--control-center", action="store_true", help="Abre directamente el Centro de Control GTK3")
     parser.add_argument("--force-show", action="store_true", help="Ignora CG_USER_TRAY_MODE=disabled al arrancar")
-    args = parser.parse_args(argv)
+    parser.add_argument("--askpass", metavar="PROMPT", nargs="?", const=ASKPASS_PROMPT_MARKER, help=argparse.SUPPRESS)
+    args = parser.parse_args(raw_argv)
 
     paths = GuardPaths()
+
+    if args.askpass is not None:
+        return run_askpass_dialog(paths, args.askpass)
 
     if args.self_check:
         return run_self_check(paths)

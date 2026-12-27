@@ -386,7 +386,7 @@ cg_usb_scan() {
       [[ "$no_excludes" == "true" ]] && ops_args+=(--no-excludes)
       [[ "$light_parallel" == "true" ]] && ops_args+=(--light-parallel)
       ops_args+=("$(cg_b64url_encode "$target")")
-      pkexec "$ops_helper" "${ops_args[@]}"
+      cg_exec_elevated --allow-rc1 ops "$ops_helper" "${ops_args[@]}"
       return $?
     fi
     cg_require_root "scan ${scan_type}" || return 1
@@ -735,7 +735,7 @@ cg_scan_device() {
       [[ "$no_excludes" == "true" ]] && ops_args+=(--no-excludes)
       [[ "$light_parallel" == "true" ]] && ops_args+=(--light-parallel)
       ops_args+=("$(cg_b64url_encode "$target")")
-      pkexec "$ops_helper" "${ops_args[@]}"
+      cg_exec_elevated --allow-rc1 ops "$ops_helper" "${ops_args[@]}"
       return $?
     fi
     cg_require_root "scan device" || return 1
