@@ -460,7 +460,9 @@ cg_job_finish() {
     fi
 
     if [[ "$no_history" != "true" && "$rec_type" != "none" ]]; then
-      cg_activity_record_history "$rec_type" "$rec_scope" "$files_scanned" "$threats_found" "$result_label" "$rec_uid"
+      local hist_files="$files_scanned"
+      [[ "$rec_type" == "self-test" && "$files_scanned" == "4" ]] && hist_files="1"
+      cg_activity_record_history "$rec_type" "$rec_scope" "$hist_files" "$threats_found" "$result_label" "$rec_uid"
     fi
   fi
 

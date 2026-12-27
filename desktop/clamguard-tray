@@ -77,6 +77,16 @@ except (ImportError, ValueError):
 
 
 SVG_STATES = ("active", "scanning", "paused", "warning", "threat")
+NON_SCAN_HISTORY_EVENTS = frozenset(
+    {
+        "self-test",
+        "signatures",
+        "fangfrisch",
+        "self-update",
+        "realtime_ctrl",
+        "vault",
+    }
+)
 ACTIVE_JOB_STATES = (
     "queued",
     "preparing",
@@ -658,13 +668,21 @@ def compute_shield_state(
         return "threat"
 
     if history:
-        latest = history[0]
-        try:
-            threats = int(latest.get("threats_found", "0"))
-        except ValueError:
-            threats = 0
-        if threats > 0 and iso_to_epoch(latest.get("timestamp", "")) > threat_ack_epoch:
-            return "threat"
+        latest_scan = next(
+            (
+                r
+                for r in history
+                if r.get("event_type", "") not in NON_SCAN_HISTORY_EVENTS
+            ),
+            None,
+        )
+        if latest_scan is not None:
+            try:
+                threats = int(latest_scan.get("threats_found", "0"))
+            except ValueError:
+                threats = 0
+            if threats > 0 and iso_to_epoch(latest_scan.get("timestamp", "")) > threat_ack_epoch:
+                return "threat"
 
     if pause.get("active", False):
         return "paused"
@@ -1129,6 +1147,31 @@ def run_self_check(paths: GuardPaths) -> int:
         errors.append("Estado threat falló")
     if (
         compute_shield_state(
+            {"state": "idle"},
+            {"active": False},
+            {"stale": False},
+            [{"timestamp": "2099-01-01T00:00:00Z", "event_type": "self-test", "threats_found": "1"}],
+            threat_ack_epoch=100,
+        )
+        != "active"
+    ):
+        errors.append("Evento sintético self-test no debe activar estado threat")
+    if (
+        compute_shield_state(
+            {"state": "idle"},
+            {"active": False},
+            {"stale": False},
+            [
+                {"timestamp": "2099-01-01T01:00:00Z", "event_type": "signatures", "threats_found": "0"},
+                {"timestamp": "2099-01-01T00:00:00Z", "event_type": "path", "threats_found": "1"},
+            ],
+            threat_ack_epoch=100,
+        )
+        != "threat"
+    ):
+        errors.append("Evento signatures no debe ocultar una amenaza real previa sin revisar")
+    if (
+        compute_shield_state(
             {"state": "scanning"},
             {"active": True},
             {"stale": True},
@@ -1546,7 +1589,9 @@ class ControlCenterWindow:
 
         def _done(rc, out, err):
             if rc == 0:
+                write_threat_ack_epoch(self.app.paths)
                 self.reload_quarantine()
+                self.app.refresh_ui(refresh_status=True)
             else:
                 self.lbl_quar_status.set_text(f"Error restaurando {qid} (rc={rc}).")
 
@@ -1588,7 +1633,12 @@ class ControlCenterWindow:
         self.app.run_admin_action(
             "whitelist-trust-qid",
             qid,
-            on_success=lambda: (self.reload_quarantine(), self.reload_whitelist()),
+            on_success=lambda: (
+                write_threat_ack_epoch(self.app.paths),
+                self.reload_quarantine(),
+                self.reload_whitelist(),
+                self.app.refresh_ui(refresh_status=True),
+            ),
         )
 
     def _on_quar_delete(self, _btn):
@@ -1605,7 +1655,9 @@ class ControlCenterWindow:
 
         def _done(rc, out, err):
             if rc == 0:
+                write_threat_ack_epoch(self.app.paths)
                 self.reload_quarantine()
+                self.app.refresh_ui(refresh_status=True)
             else:
                 self.lbl_quar_status.set_text(f"Error eliminando {qid} (rc={rc}).")
 

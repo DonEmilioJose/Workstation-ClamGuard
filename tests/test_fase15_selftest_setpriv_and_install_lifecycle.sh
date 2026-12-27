@@ -192,16 +192,25 @@ assert_contains "$ST_ERR_OUT" "Access denied" "self-test incluye el diagnóstico
 printf '\n=== [2/4] self-test E2E unificado (1 sola fila self-test, 0 filas path) ===\n'
 
 rm -f "${CG_ROOT_PREFIX}/var/lib/clamguard/history.tsv"
-ST_OK_OUT="$("$CLI" self-test 2>&1)"
+ST_OK_OUT="$(CG_JOB_HOLD_SEC=0 "$CLI" self-test 2>&1)"
 ST_OK_RC=$?
 assert_eq "0" "$ST_OK_RC" "self-test E2E exitoso retorna 0"
 assert_contains "$ST_OK_OUT" "/var/tmp/clamguard/.tmp/selftest." "self-test usa sandbox en /var/tmp/clamguard/.tmp (sin /tmp)"
 
 HIST_FILE="${CG_ROOT_PREFIX}/var/lib/clamguard/history.tsv"
 ST_ROWS="$(awk -F'\t' 'NR>1 && $2=="self-test" && $8=="ok"{c++} END{print c+0}' "$HIST_FILE")"
+ST_FILES="$(awk -F'\t' 'NR>1 && $2=="self-test" && $8=="ok"{print $5; exit}' "$HIST_FILE")"
+ST_THREATS="$(awk -F'\t' 'NR>1 && $2=="self-test" && $8=="ok"{print $6; exit}' "$HIST_FILE")"
 PATH_ROWS="$(awk -F'\t' 'NR>1 && $2=="path"{c++} END{print c+0}' "$HIST_FILE")"
 assert_eq "1" "$ST_ROWS" "history.tsv registra exactamente 1 evento self-test (ok)"
+assert_eq "1" "$ST_FILES" "history.tsv registra FILES_SCANNED=1 para self-test"
+assert_eq "0" "$ST_THREATS" "history.tsv registra THREATS_FOUND=0 para self-test (sin falsa amenaza)"
 assert_eq "0" "$PATH_ROWS" "history.tsv NO registra ninguna fila duplicada 'path'"
+
+if command -v python3 >/dev/null 2>&1; then
+  DUMP_AFTER_ST="$("$CLI" tray --dump-state 2>/dev/null || true)"
+  assert_contains "$DUMP_AFTER_ST" '"shield_state": "active"' "tras self-test exitoso el escudo vuelve a active (no threat)"
+fi
 
 # ------------------------------------------------------------------------------
 # [3/4] Ciclo de vida en install: servicios, jobs previos y arranque automático GUI

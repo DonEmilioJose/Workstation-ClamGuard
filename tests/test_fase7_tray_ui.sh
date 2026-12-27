@@ -155,17 +155,25 @@ assert_contains "$DUMP_PAUSED" '"shield_state": "paused"' "estado paused prioriz
 assert_contains "$DUMP_PAUSED" '"label": "Pausa"' "etiqueta Pausa cuando proteccion pausada"
 assert_contains "$DUMP_PAUSED" 'clamguard-paused.svg' "resuelve icono clamguard-paused.svg"
 
-# 3d. Estado threat (evento reciente con THREATS_FOUND=1 en history.tsv) y ack
+# 3d. Estado threat (evento reciente con THREATS_FOUND=1 en history.tsv), no enmascarado por signatures, y ack
 printf 'TIMESTAMP_ISO\tEVENT_TYPE\tOWNER_UID\tPUBLIC_SCOPE\tFILES_SCANNED\tTHREATS_FOUND\tDURATION_SEC\tRESULT\n' > "${SANDBOX}/var/lib/clamguard/history.tsv"
 printf '2099-01-01T12:00:00Z\tpath\t%s\t/home/alice\t3\t1\t2\tthreat\n' "$(id -u)" >> "${SANDBOX}/var/lib/clamguard/history.tsv"
+printf '2099-01-01T13:00:00Z\tsignatures\t0\tfreshclam-auto\t0\t0\t1\tupdated\n' >> "${SANDBOX}/var/lib/clamguard/history.tsv"
 DUMP_THREAT="$("$CLI" tray --dump-state)"
-assert_contains "$DUMP_THREAT" '"shield_state": "threat"' "estado threat ante amenaza reciente no reconocida"
+assert_contains "$DUMP_THREAT" '"shield_state": "threat"' "estado threat ante amenaza reciente no reconocida (no ocultada por signatures)"
 assert_contains "$DUMP_THREAT" 'clamguard-threat.svg' "resuelve icono clamguard-threat.svg"
 
 # Reconocer alerta -> debe volver a paused
 printf '4102444800\n' > "${SANDBOX}/home/alice/.cache/clamguard/threat_ack.epoch"
 DUMP_ACK="$("$CLI" tray --dump-state)"
 assert_contains "$DUMP_ACK" '"shield_state": "paused"' "threat_ack.epoch limpia alerta y vuelve a paused"
+
+# Evento sintético self-test nunca debe disparar estado threat (incluso sin ack)
+printf 'TIMESTAMP_ISO\tEVENT_TYPE\tOWNER_UID\tPUBLIC_SCOPE\tFILES_SCANNED\tTHREATS_FOUND\tDURATION_SEC\tRESULT\n' > "${SANDBOX}/var/lib/clamguard/history.tsv"
+printf '2099-01-02T12:00:00Z\tself-test\t0\tself-test\t1\t1\t1\tok\n' >> "${SANDBOX}/var/lib/clamguard/history.tsv"
+rm -f "${SANDBOX}/home/alice/.cache/clamguard/threat_ack.epoch"
+DUMP_ST_NO_THREAT="$("$CLI" tray --dump-state)"
+assert_contains "$DUMP_ST_NO_THREAT" '"shield_state": "paused"' "evento sintético self-test nunca activa estado threat"
 
 # 3e. Estado scanning (prioridad máxima) + DAC tooltip privacy
 MY_UID="$(id -u)"

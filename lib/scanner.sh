@@ -1387,8 +1387,9 @@ cg_self_test() {
   # Paso 2: Verificación SHA-256 en cuarentena
   cg_job_update "$st_job_id" --current 2 --phase "Verificando SHA-256…"
   if ! cg_quarantine_verify "$st_qid"; then
+    cg_quarantine_delete "$st_qid" --caller-uid 0 >/dev/null 2>&1 || true
     rm -rf "$st_dir"
-    cg_job_finish "$st_job_id" "2" "1" "error"
+    cg_job_finish "$st_job_id" "2" "0" "error"
     cg_log_error "Self-Test fallido al verificar integridad SHA-256 de ${st_qid}."
     return 1
   fi
@@ -1396,8 +1397,9 @@ cg_self_test() {
   # Paso 3: Restauración segura y verificación de hash
   cg_job_update "$st_job_id" --current 3 --phase "Restaurando y limpiando…"
   if ! cg_quarantine_restore "$st_qid" --caller-uid 0; then
+    cg_quarantine_delete "$st_qid" --caller-uid 0 >/dev/null 2>&1 || true
     rm -rf "$st_dir"
-    cg_job_finish "$st_job_id" "3" "1" "error"
+    cg_job_finish "$st_job_id" "3" "0" "error"
     cg_log_error "Self-Test fallido al restaurar ${st_qid}."
     return 1
   fi
@@ -1409,13 +1411,13 @@ cg_self_test() {
   rm -rf "$st_dir"
 
   if [[ "$restored_sha" != "$orig_sha" ]]; then
-    cg_job_finish "$st_job_id" "3" "1" "error"
+    cg_job_finish "$st_job_id" "3" "0" "error"
     cg_log_error "Self-Test fallido: SHA-256 restaurado no coincide."
     return 1
   fi
 
-  # Paso 4: Notificación de cierre (1 solo evento 'self-test' en history.tsv)
-  cg_job_finish "$st_job_id" "4" "1" "ok"
+  # Paso 4: Notificación de cierre (1 solo evento 'self-test' en history.tsv, 0 amenazas reales)
+  cg_job_finish "$st_job_id" "4" "0" "ok"
   cg_notify_send "low" "info" "Workstation-ClamGuard: Self-Test E2E OK" "Detección EICAR, cuarentena TSV v1 (${st_qid}), SHA-256 y limpieza verificados."
   cg_log_ok "Self-Test E2E superado correctamente (QID=${st_qid}, directorio temporal limpiado)."
   return 0
