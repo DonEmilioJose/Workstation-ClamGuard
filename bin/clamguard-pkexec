@@ -145,11 +145,21 @@ case "$ACTION" in
       cg_log_error "Ruta decodificada inválida o insegura."
       exit 64
     fi
-    if [[ -L "$DECODED_TARGET" || ! -f "$DECODED_TARGET" ]]; then
+    if cg_path_has_symlink_ancestor "$DECODED_TARGET" || [[ -L "$DECODED_TARGET" || ! -f "$DECODED_TARGET" ]]; then
       cg_log_error "Objetivo no válido (enlace simbólico o inexistente)."
       exit 1
     fi
-    FILE_OWNER_UID="$(stat -c '%u' -- "$DECODED_TARGET" 2>/dev/null || echo -1)"
+
+    ORIG_DIR="$(cd -- "$(dirname -- "$DECODED_TARGET")" && pwd -P)"
+    ORIG_ABS_PATH="${ORIG_DIR}/$(basename -- "$DECODED_TARGET")"
+
+    REAL_OWNER_UID="$(stat -c '%u' -- "$ORIG_ABS_PATH" 2>/dev/null || echo -1)"
+    FILE_OWNER_UID="$REAL_OWNER_UID"
+    FILE_OWNER_USER="$(stat -c '%U' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "")"
+    FILE_ORIG_MODE="$(stat -c '%a' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "600")"
+    FILE_NLINK="$(stat -c '%h' -- "$ORIG_ABS_PATH" 2>/dev/null || echo 0)"
+    FILE_DEV_INO="$(stat -c '%d:%i' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "")"
+
     if [[ "$SANDBOX_MODE" == "true" && -n "${CG_SANDBOX_FILE_OWNER_UID:-}" && "${CG_SANDBOX_FILE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
       FILE_OWNER_UID="$CG_SANDBOX_FILE_OWNER_UID"
     fi
@@ -157,7 +167,53 @@ case "$ACTION" in
       cg_log_error "Acceso denegado: el archivo pertenece al UID ${FILE_OWNER_UID} (invocador: ${CALLER_UID})."
       exit 126
     fi
-    cg_quarantine_isolate --print-qid "$DECODED_TARGET" "$THREAT_NAME" "manual"
+    if [[ ! "$FILE_NLINK" =~ ^[0-9]+$ ]] || (( FILE_NLINK != 1 )); then
+      cg_log_error "Aislamiento rechazado: enlaces físicos múltiples detectados (nlink=${FILE_NLINK})."
+      exit 126
+    fi
+
+    cg_ensure_safe_run_dir || exit $?
+    STAGE_DIR="$(mktemp -d "${CG_RUN_PRIV_TMP_DIR}/ownstage.XXXXXX")"
+    chmod 0700 "$STAGE_DIR"
+    STAGE_FILE="${STAGE_DIR}/target.bin"
+
+    _cg_pk_rollback_staged() {
+      if [[ -f "$STAGE_FILE" && ! -L "$STAGE_FILE" ]]; then
+        if ! cg_path_has_symlink_ancestor "$ORIG_ABS_PATH" && [[ ! -e "$ORIG_ABS_PATH" && ! -L "$ORIG_ABS_PATH" ]]; then
+          mv -n -T -- "$STAGE_FILE" "$ORIG_ABS_PATH" 2>/dev/null || true
+        fi
+      fi
+      rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+    }
+
+    if ! mv -n -T -- "$ORIG_ABS_PATH" "$STAGE_FILE" 2>/dev/null || [[ -e "$ORIG_ABS_PATH" || ! -f "$STAGE_FILE" || -L "$STAGE_FILE" ]]; then
+      rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+      cg_log_error "No se pudo trasladar de forma segura el objetivo al área de staging."
+      exit 1
+    fi
+
+    STAGED_UID="$(stat -c '%u' -- "$STAGE_FILE" 2>/dev/null || echo -1)"
+    STAGED_NLINK="$(stat -c '%h' -- "$STAGE_FILE" 2>/dev/null || echo 0)"
+    STAGED_DEV_INO="$(stat -c '%d:%i' -- "$STAGE_FILE" 2>/dev/null || echo "")"
+    if [[ ! "$STAGED_NLINK" =~ ^[0-9]+$ ]] || (( STAGED_NLINK != 1 )) || [[ "$STAGED_UID" != "$REAL_OWNER_UID" ]] \
+       || [[ "${STAGED_DEV_INO%%:*}" == "${FILE_DEV_INO%%:*}" && "$STAGED_DEV_INO" != "$FILE_DEV_INO" ]]; then
+      _cg_pk_rollback_staged
+      cg_log_error "Aislamiento abortado: anomalía de integridad detectada durante staging."
+      exit 126
+    fi
+
+    ISO_RC=0
+    cg_quarantine_isolate --print-qid \
+      --orig-path "$ORIG_ABS_PATH" \
+      --orig-uid "$FILE_OWNER_UID" \
+      --orig-user "$FILE_OWNER_USER" \
+      --orig-mode "$FILE_ORIG_MODE" \
+      "$STAGE_FILE" "$THREAT_NAME" "manual" || ISO_RC=$?
+    if (( ISO_RC != 0 )); then
+      _cg_pk_rollback_staged
+      exit "$ISO_RC"
+    fi
+    rm -rf -- "$STAGE_DIR" 2>/dev/null || true
     ;;
 
   scan-cancel-own)

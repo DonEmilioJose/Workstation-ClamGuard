@@ -195,8 +195,10 @@ _cg_usb_prompt_zenity() {
   fi
 
   local timeout_sec="${CG_USB_DIALOG_TIMEOUT_SEC:-60}"
-  local dialog_text
-  dialog_text="Se detectaron ${threat_count} amenaza(s) en la unidad extraíble:\n${mount_point}\n\n${threat_summary}\n\n¿Deseas aislar los archivos infectados en la cuarentena local?\n(Si ignoras o expira el tiempo de ${timeout_sec}s, permanecerán en modo Solo Alerta)."
+  local safe_mp safe_summary dialog_text
+  safe_mp="$(cg_sanitize_display_text "$mount_point")"
+  safe_summary="$(cg_sanitize_multiline_text "$threat_summary")"
+  dialog_text="Se detectaron ${threat_count} amenaza(s) en la unidad extraíble:\n${safe_mp}\n\n${safe_summary}\n\n¿Deseas aislar los archivos infectados en la cuarentena local?\n(Si ignoras o expira el tiempo de ${timeout_sec}s, permanecerán en modo Solo Alerta)."
 
   local zrc=0
   if [[ -z "$prefix" && "${EUID:-$(id -u)}" -eq 0 && "$chosen_uid" != "0" ]]; then
@@ -204,7 +206,7 @@ _cg_usb_prompt_zenity() {
       runuser -u "$chosen_user" -- env \
         DBUS_SESSION_BUS_ADDRESS="unix:path=${chosen_bus}" \
         ${chosen_disp:+DISPLAY="$chosen_disp"} \
-        zenity --question \
+        zenity --question --no-markup \
           --title="Workstation-ClamGuard — ¡Amenaza en USB!" \
           --text="$dialog_text" \
           --ok-label="Aislar en Cuarentena" \
@@ -219,7 +221,7 @@ _cg_usb_prompt_zenity() {
       CG_ZENITY_UID="$chosen_uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=${chosen_bus}" \
       ${chosen_disp:+DISPLAY="$chosen_disp"} \
-      zenity --question \
+      zenity --question --no-markup \
         --title="Workstation-ClamGuard — ¡Amenaza en USB!" \
         --text="$dialog_text" \
         --ok-label="Aislar en Cuarentena" \
@@ -280,7 +282,7 @@ cg_device_list() {
           if [[ -d "$MOUNTPOINT" ]] && ! _cg_dev_seen "$MOUNTPOINT"; then
             dev_mps+=("$MOUNTPOINT")
             dev_names+=("/dev/${NAME}")
-            dev_labels+=("${LABEL:-$(basename -- "$MOUNTPOINT")}")
+            dev_labels+=("$(cg_sanitize_display_text "${LABEL:-$(basename -- "$MOUNTPOINT")}")")
             dev_sizes+=("${SIZE:-?}")
             dev_fstypes+=("${FSTYPE:-unknown}")
             dev_removables+=("$( [[ "$RM" == "1" ]] && echo true || echo false )")
@@ -300,7 +302,7 @@ cg_device_list() {
       if ! _cg_dev_seen "$child"; then
         dev_mps+=("$child")
         dev_names+=("mounted")
-        dev_labels+=("$(basename -- "$child")")
+        dev_labels+=("$(cg_sanitize_display_text "$(basename -- "$child")")")
         dev_sizes+=("?")
         dev_fstypes+=("mounted")
         dev_removables+=("true")
@@ -312,7 +314,7 @@ cg_device_list() {
     if ! _cg_dev_seen "$child"; then
       dev_mps+=("$child")
       dev_names+=("mounted")
-      dev_labels+=("$(basename -- "$child")")
+      dev_labels+=("$(cg_sanitize_display_text "$(basename -- "$child")")")
       dev_sizes+=("?")
       dev_fstypes+=("mounted")
       dev_removables+=("false")
@@ -347,7 +349,7 @@ cg_device_list() {
   local i
   for (( i = 0; i < ${#dev_mps[@]}; i++ )); do
     printf '%-14s %-18s %-8s %-10s %s\n' \
-      "${dev_names[$i]}" "${dev_labels[$i]:0:18}" "${dev_sizes[$i]}" "${dev_fstypes[$i]}" "${dev_mps[$i]}"
+      "${dev_names[$i]}" "${dev_labels[$i]:0:18}" "${dev_sizes[$i]}" "${dev_fstypes[$i]}" "$(cg_sanitize_display_text "${dev_mps[$i]}")"
   done
 }
 
@@ -626,7 +628,7 @@ cg_usb_scan() {
     fi
     threat_paths+=("$infected_path")
     threat_names+=("$threat")
-    summary="${summary}- $(basename -- "$infected_path") (${threat})\n"
+    summary="${summary}- $(cg_sanitize_display_text "$(basename -- "$infected_path")") ($(cg_sanitize_display_text "$threat"))\n"
   done < "$out_tmp"
 
   rm -f "$filelist" "$out_tmp" "$count_tmp" "${count_tmp}.done"

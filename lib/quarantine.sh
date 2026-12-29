@@ -46,9 +46,7 @@ cg_quarantine_generate_qid() {
 }
 
 cg_quarantine_sanitize_field() {
-  local val="${1:-}"
-  val="$(printf '%s' "$val" | tr '\t\r\n' '   ')"
-  printf '%s' "$val"
+  cg_sanitize_display_text "${1:-}"
 }
 
 cg_quarantine_init() {
@@ -84,10 +82,42 @@ _cg_manifest_update_status_unlocked() {
 # ------------------------------------------------------------------------------
 cg_quarantine_isolate() {
   local print_qid_only="false"
-  if [[ "${1:-}" == "--print-qid" ]]; then
-    print_qid_only="true"
-    shift
-  fi
+  local orig_path_override=""
+  local orig_uid_override=""
+  local orig_user_override=""
+  local orig_mode_override=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --print-qid)
+        print_qid_only="true"
+        shift
+        ;;
+      --orig-path)
+        orig_path_override="${2:-}"
+        shift 2
+        ;;
+      --orig-uid)
+        orig_uid_override="${2:-}"
+        shift 2
+        ;;
+      --orig-user)
+        orig_user_override="${2:-}"
+        shift 2
+        ;;
+      --orig-mode)
+        orig_mode_override="${2:-}"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
 
   local filepath="${1:-}"
   local threat_name="${2:-Manual-Quarantine}"
@@ -118,22 +148,23 @@ cg_quarantine_isolate() {
       ;;
   esac
 
-  local abs_dir abs_path
+  local abs_dir abs_path record_path
   abs_dir="$(cd "$(dirname -- "$filepath")" && pwd -P)"
   abs_path="${abs_dir}/$(basename -- "$filepath")"
+  record_path="${orig_path_override:-$abs_path}"
 
   local owner_uid owner_user size_bytes orig_mode sha256 orig_path_b64 ts_iso qid stored_filename
-  owner_uid="$(stat -c '%u' -- "$abs_path")"
-  owner_user="$(stat -c '%U' -- "$abs_path")"
+  owner_uid="${orig_uid_override:-$(stat -c '%u' -- "$abs_path")}"
+  owner_user="${orig_user_override:-$(stat -c '%U' -- "$abs_path")}"
   size_bytes="$(stat -c '%s' -- "$abs_path")"
-  orig_mode="$(stat -c '%a' -- "$abs_path")"
+  orig_mode="${orig_mode_override:-$(stat -c '%a' -- "$abs_path")}"
 
   # Overrides controlados exclusivamente en modo sandbox aislado para pruebas multi-usuario/antigüedad
   if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" ]]; then
-    if [[ -n "${CG_SANDBOX_FORCE_OWNER_UID:-}" && "${CG_SANDBOX_FORCE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+    if [[ -z "$orig_uid_override" && -n "${CG_SANDBOX_FORCE_OWNER_UID:-}" && "${CG_SANDBOX_FORCE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
       owner_uid="$CG_SANDBOX_FORCE_OWNER_UID"
     fi
-    if [[ -n "${CG_SANDBOX_FORCE_OWNER_USER:-}" ]]; then
+    if [[ -z "$orig_user_override" && -n "${CG_SANDBOX_FORCE_OWNER_USER:-}" ]]; then
       owner_user="$CG_SANDBOX_FORCE_OWNER_USER"
     fi
     if [[ -n "${CG_QUARANTINE_NOW_ISO:-}" ]]; then
@@ -150,7 +181,7 @@ cg_quarantine_isolate() {
   ts_iso="${ts_iso:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}"
 
   sha256="$(sha256sum -- "$abs_path" | awk '{print $1}')"
-  orig_path_b64="$(cg_b64_encode "$abs_path")"
+  orig_path_b64="$(cg_b64_encode "$record_path")"
 
   cg_quarantine_init
   local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
@@ -206,7 +237,7 @@ cg_quarantine_isolate() {
   if declare -F cg_plugins_emit >/dev/null 2>&1; then
     cg_plugins_emit "on_quarantine_change" \
       "SCAN_TYPE=${origin_type}" \
-      "TARGET_PATH=${abs_path}" \
+      "TARGET_PATH=${record_path}" \
       "THREAT_NAME=${threat_name}" \
       "SHA256=${sha256}" \
       "QUARANTINE_ID=${qid}" \
@@ -283,10 +314,12 @@ cg_quarantine_list() {
     fi
 
     cg_b64_decode_to_var decoded_path "$path_b64"
-    display_path="$(printf '%s' "$decoded_path" | tr '\r\n\t' '   ')"
+    display_path="$(cg_sanitize_display_text "$decoded_path")"
+    local display_threat
+    display_threat="$(cg_sanitize_display_text "$threat")"
 
     printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
-      "$qid" "$ts" "${uid}:${user}" "$origin" "$status" "${threat:0:24}" "$display_path"
+      "$qid" "$ts" "${uid}:${user}" "$origin" "$status" "${display_threat:0:24}" "$display_path"
     count=$((count + 1))
   done < "$CG_MANIFEST_PATH"
 
@@ -465,7 +498,10 @@ cg_quarantine_restore() {
 
     local dest_path=""
     cg_b64_decode_to_var dest_path "$path_b64"
-    if [[ -z "$dest_path" || "$dest_path" != /* || "$dest_path" == *"/../"* || "$dest_path" == *"/.." ]]; then
+    if [[ -z "$dest_path" || "$dest_path" != /* || "$dest_path" == */ \
+       || "$dest_path" == *"/../"* || "$dest_path" == *"/.." \
+       || "$dest_path" == *"/./"* || "$dest_path" == *"/." \
+       || "$dest_path" == *$'\n'* || "$dest_path" == *$'\r'* ]]; then
       cg_log_error "Ruta original decodificada insegura para ${target_qid}."
       exit 1
     fi
@@ -473,6 +509,75 @@ cg_quarantine_restore() {
     if [[ -e "$dest_path" || -L "$dest_path" ]]; then
       cg_log_error "El destino ya existe y no se sobrescribirá por seguridad: ${dest_path}"
       exit 1
+    fi
+
+    # Anti-LPE (ADR-017 / HotFix 20): ningún ancestro existente puede ser symlink
+    if cg_path_has_symlink_ancestor "$dest_path"; then
+      cg_log_error "Restauración bloqueada (anti-LPE): enlace simbólico detectado en ruta ancestro de '${dest_path}'."
+      if [[ "$caller_uid" != "0" ]]; then
+        exit 126
+      fi
+      exit 1
+    fi
+
+    local dest_dir
+    dest_dir="$(dirname -- "$dest_path")"
+
+    if [[ "$caller_uid" != "0" ]]; then
+      if cg_is_critical_os_path "$dest_path"; then
+        cg_log_error "Acceso denegado (anti-LPE): prohibido restaurar en ruta crítica del SO '${dest_path}'."
+        exit 126
+      fi
+
+      local deepest_dir="$dest_dir"
+      while [[ "$deepest_dir" != "/" && ! -e "$deepest_dir" && ! -L "$deepest_dir" ]]; do
+        deepest_dir="$(dirname -- "$deepest_dir")"
+      done
+
+      if [[ ! -d "$deepest_dir" || -L "$deepest_dir" ]]; then
+        cg_log_error "Acceso denegado (anti-LPE): directorio ancestro inválido '${deepest_dir}'."
+        exit 126
+      fi
+
+      local canon_deepest=""
+      canon_deepest="$(cd -- "$deepest_dir" 2>/dev/null && pwd -P || true)"
+      if [[ -z "$canon_deepest" || "$canon_deepest" != "$deepest_dir" ]] || cg_is_critical_os_path "$canon_deepest"; then
+        cg_log_error "Acceso denegado (anti-LPE): directorio ancestro canónico rechazado ('${deepest_dir}' -> '${canon_deepest}')."
+        exit 126
+      fi
+
+      local parent_uid
+      parent_uid="$(stat -c '%u' -- "$canon_deepest" 2>/dev/null || echo -1)"
+      if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
+        if [[ -n "${CG_SANDBOX_PARENT_OWNER_UID:-}" && "${CG_SANDBOX_PARENT_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+          parent_uid="$CG_SANDBOX_PARENT_OWNER_UID"
+        elif [[ "$parent_uid" == "${EUID:-$(id -u)}" ]]; then
+          local logical_deepest
+          logical_deepest="$(cg_path_to_logical "$canon_deepest")"
+          if [[ "$logical_deepest" =~ ^/home/([^/]+)(/|$) ]]; then
+            local path_home_user="${BASH_REMATCH[1]}"
+            if [[ -n "$user" && "$user" != "UNKNOWN" && "$path_home_user" == "$user" ]]; then
+              parent_uid="$uid"
+            else
+              parent_uid="-1"
+            fi
+          else
+            case "$logical_deepest" in
+              /|/home|/tmp|/var|/var/tmp|/opt|/srv|/media|/run|/run/media|/mnt)
+                parent_uid="0"
+                ;;
+              *)
+                parent_uid="$uid"
+                ;;
+            esac
+          fi
+        fi
+      fi
+
+      if [[ "$parent_uid" != "$caller_uid" ]]; then
+        cg_log_error "Acceso denegado (anti-LPE): el directorio padre '${canon_deepest}' (UID ${parent_uid}) no pertenece al invocador (UID ${caller_uid})."
+        exit 126
+      fi
     fi
 
     local blob_path="${CG_QUARANTINE_DIR}/blobs/${stored}"
@@ -490,20 +595,78 @@ cg_quarantine_restore() {
       exit 1
     fi
 
-    mkdir -p -- "$(dirname -- "$dest_path")"
-    mv -- "$blob_path" "$dest_path"
+    local owner_gid=""
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "$uid" =~ ^[0-9]+$ ]]; then
+      owner_gid="$(id -g "$uid" 2>/dev/null || printf '%s' "$uid")"
+    fi
 
-    # Aplicar permisos originales enmascarando bits SUID/SGID (solo 0777)
+    # Crear subdirectorios faltantes paso a paso sin seguir symlinks
+    if [[ ! -d "$dest_dir" ]]; then
+      local cur_dir="" dir_comp
+      local -a dir_parts=()
+      IFS='/' read -r -a dir_parts <<< "${dest_dir#/}"
+      for dir_comp in "${dir_parts[@]}"; do
+        [[ -n "$dir_comp" ]] || continue
+        cur_dir="${cur_dir}/${dir_comp}"
+        if [[ -L "$cur_dir" ]]; then
+          chmod 0000 -- "$blob_path"
+          cg_log_error "Restauración abortada: symlink detectado durante creación de '${cur_dir}'."
+          exit 126
+        fi
+        if [[ ! -d "$cur_dir" ]]; then
+          if [[ -e "$cur_dir" ]]; then
+            chmod 0000 -- "$blob_path"
+            cg_log_error "Restauración abortada: componente '${cur_dir}' no es un directorio."
+            exit 1
+          fi
+          if ! mkdir -m 0700 -- "$cur_dir"; then
+            chmod 0000 -- "$blob_path"
+            cg_log_error "No se pudo crear el directorio '${cur_dir}' de forma segura."
+            exit 1
+          fi
+          if [[ ! -d "$cur_dir" || -L "$cur_dir" ]]; then
+            chmod 0000 -- "$blob_path"
+            cg_log_error "Restauración abortada: validación post-mkdir fallida en '${cur_dir}'."
+            exit 126
+          fi
+          if [[ "${EUID:-$(id -u)}" -eq 0 && -n "$owner_gid" ]]; then
+            chown -h "${uid}:${owner_gid}" -- "$cur_dir" 2>/dev/null || true
+          fi
+        fi
+      done
+    fi
+
+    # Aplicar permisos y propietario enmascarando SUID/SGID (solo 0777) DENTRO de blobs/ (0700)
+    # antes de mover para eliminar carreras TOCTOU post-mv sobre chown/chmod.
     local safe_mode="0600"
     if [[ "$mode" =~ ^[0-7]{3,4}$ ]]; then
       safe_mode="$(printf '%04o' "$(( 8#${mode} & 8#0777 ))")"
     fi
-    chmod "$safe_mode" -- "$dest_path"
+    chmod "$safe_mode" -- "$blob_path"
+    if [[ "${EUID:-$(id -u)}" -eq 0 && -n "$owner_gid" ]]; then
+      chown -h "${uid}:${owner_gid}" -- "$blob_path" 2>/dev/null || true
+    fi
 
-    if [[ "${EUID:-$(id -u)}" -eq 0 && "$uid" =~ ^[0-9]+$ ]]; then
-      local owner_gid
-      owner_gid="$(id -g "$uid" 2>/dev/null || printf '%s' "$uid")"
-      chown "${uid}:${owner_gid}" -- "$dest_path" 2>/dev/null || true
+    # Revalidación final anti-carrera justo antes de mover
+    if cg_path_has_symlink_ancestor "$dest_path" || [[ -e "$dest_path" || -L "$dest_path" ]]; then
+      if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        chown -h 0:0 -- "$blob_path" 2>/dev/null || true
+      fi
+      chmod 0000 -- "$blob_path"
+      cg_log_error "Restauración abortada: condición insegura o colisión detectada en '${dest_path}'."
+      exit 126
+    fi
+
+    mv -n -T -- "$blob_path" "$dest_path" || true
+    if [[ -e "$blob_path" || -L "$dest_path" || ! -f "$dest_path" ]]; then
+      if [[ -e "$blob_path" ]]; then
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+          chown -h 0:0 -- "$blob_path" 2>/dev/null || true
+        fi
+        chmod 0000 -- "$blob_path"
+      fi
+      cg_log_error "No se pudo mover el archivo de forma atómica a '${dest_path}'."
+      exit 1
     fi
 
     local post_sha
@@ -514,7 +677,7 @@ cg_quarantine_restore() {
     fi
 
     _cg_manifest_update_status_unlocked "$target_qid" "restored"
-    cg_log_ok "Elemento ${target_qid} restaurado con integridad SHA-256 verificada en: ${dest_path}"
+    cg_log_ok "Elemento ${target_qid} restaurado con integridad SHA-256 verificada en: $(cg_sanitize_display_text "$dest_path")"
   ) 9>"$lock_file" || rc=$?
 
   if [[ "$rc" -eq 0 ]] && declare -F cg_plugins_emit >/dev/null 2>&1; then

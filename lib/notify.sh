@@ -37,6 +37,14 @@ cg_notify_send() {
     *) category="info" ;;
   esac
 
+  # Integridad anti-silencio (ADR-017 / HotFix 20): amenazas siempre con urgencia crítica
+  if [[ "$category" == "threat" ]]; then
+    urgency="critical"
+  fi
+
+  title="$(cg_sanitize_display_text "$title")"
+  body="$(cg_sanitize_multiline_text "$body")"
+
   # Degradación limpia en entornos Headless sin notify-send o loginctl
   if ! command -v notify-send >/dev/null 2>&1 || ! command -v loginctl >/dev/null 2>&1; then
     return 0
@@ -100,19 +108,22 @@ cg_notify_send() {
     seen_uids="${seen_uids}${uid} "
 
     # Respetar preferencias de notificación del usuario (lib/user_policy.sh)
+    # Integridad anti-silencio (ADR-017 / HotFix 20): category=threat ignora silent
     cg_user_policy_load "$user" >/dev/null 2>&1 || true
-    case "${CG_EFF_USER_NOTIFY_LEVEL:-all}" in
-      silent)
-        continue
-        ;;
-      threats-only)
-        if [[ "$category" == "info" ]]; then
+    if [[ "$category" != "threat" ]]; then
+      case "${CG_EFF_USER_NOTIFY_LEVEL:-all}" in
+        silent)
           continue
-        fi
-        ;;
-      all|*)
-        ;;
-    esac
+          ;;
+        threats-only)
+          if [[ "$category" == "info" ]]; then
+            continue
+          fi
+          ;;
+        all|*)
+          ;;
+      esac
+    fi
 
     if [[ -z "$prefix" && "${EUID:-$(id -u)}" -eq 0 && "$uid" != "0" ]]; then
       if command -v runuser >/dev/null 2>&1; then

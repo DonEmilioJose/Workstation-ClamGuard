@@ -90,6 +90,9 @@ POLKIT_NOISE_RE = re.compile(
     r"^\s*(====\s*AUTHENTICAT(?:ING FOR .*|ION FAILED)\s*====|Authenticating as:\s+.*)$"
 )
 HOME_PATH_RE = re.compile(r"/home/[^/\s:'\"]+")
+BIDI_CTRL_RE = re.compile(
+    r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
 SVG_STATES = ("active", "scanning", "paused", "warning", "threat")
 NON_SCAN_HISTORY_EVENTS = frozenset(
     {
@@ -307,6 +310,20 @@ def save_user_prefs(paths: GuardPaths, updates: dict) -> None:
         raise
 
 
+def sanitize_display_text(raw) -> str:
+    if raw is None:
+        return ""
+    return BIDI_CTRL_RE.sub("", str(raw).replace("\r", ""))
+
+
+def sanitize_single_line(raw) -> str:
+    return (
+        sanitize_display_text(raw)
+        .replace("\n", " ")
+        .replace("\t", " ")
+    )
+
+
 def b64url_encode(raw_text: str) -> str:
     return (
         base64.urlsafe_b64encode(raw_text.encode("utf-8"))
@@ -506,24 +523,37 @@ def parse_activity_live(paths: GuardPaths) -> dict:
     pub = parse_kv_file(paths.activity_file)
     priv = parse_kv_file(paths.user_activity_file)
 
-    # Elegir registro activo (público o privado de usuario sin root)
-    pub_state = pub.get("CG_ACT_STATE", "idle")
-    priv_state = priv.get("CG_ACT_STATE", "idle")
-
-    chosen = pub if pub_state != "idle" else (priv if priv_state != "idle" else pub)
-    state = chosen.get("CG_ACT_STATE", "idle")
-    pid = int(chosen.get("CG_ACT_PID", "0") or 0) if chosen.get("CG_ACT_PID", "0").isdigit() else 0
-    if state != "idle" and pid > 0 and not pid_is_alive(pid):
-        state = "idle"
-        pid = 0
-
     def _to_int(val, default=0):
         return int(val) if str(val).isdigit() else default
+
+    pub_state = pub.get("CG_ACT_STATE", "idle")
+    pub_pid = _to_int(pub.get("CG_ACT_PID", "0"), 0)
+    pub_active = pub_state != "idle" and (pub_pid <= 0 or pid_is_alive(pub_pid))
+
+    priv_state = priv.get("CG_ACT_STATE", "idle")
+    priv_pid = _to_int(priv.get("CG_ACT_PID", "0"), 0)
+    priv_active = priv_state != "idle" and (priv_pid <= 0 or pid_is_alive(priv_pid))
+
+    if pub_active:
+        chosen = pub
+        state = pub_state
+        pid = pub_pid
+        trusted_source = True
+    elif priv_active:
+        chosen = priv
+        state = priv_state
+        pid = priv_pid
+        trusted_source = False
+    else:
+        chosen = pub
+        state = "idle"
+        pid = 0
+        trusted_source = True
 
     owner_uid = _to_int(chosen.get("CG_ACT_OWNER_UID", "0"), 0)
     private_target = ""
     if owner_uid == os.getuid() and priv.get("CG_ACT_PRIVATE_TARGET"):
-        private_target = priv.get("CG_ACT_PRIVATE_TARGET", "")
+        private_target = sanitize_single_line(priv.get("CG_ACT_PRIVATE_TARGET", ""))
 
     return {
         "state": state,
@@ -532,8 +562,9 @@ def parse_activity_live(paths: GuardPaths) -> dict:
         "total": _to_int(chosen.get("CG_ACT_TOTAL", "0"), 0) if state != "idle" else 0,
         "pid": pid,
         "owner_uid": owner_uid,
-        "public_scope": chosen.get("CG_ACT_PUBLIC_SCOPE", "") if state != "idle" else "",
+        "public_scope": sanitize_single_line(chosen.get("CG_ACT_PUBLIC_SCOPE", "")) if state != "idle" else "",
         "private_target": private_target if state != "idle" else "",
+        "trusted_source": trusted_source,
     }
 
 
@@ -614,25 +645,26 @@ def parse_jobs_live(paths: GuardPaths, now_epoch: int = None) -> list:
             owner_uid = _to_int(kv.get("CG_JOB_OWNER_UID", "0"), 0)
             priv_target = ""
             if owner_uid == my_uid and kv.get("CG_JOB_PRIVATE_TARGET"):
-                priv_target = kv.get("CG_JOB_PRIVATE_TARGET", "")
+                priv_target = sanitize_single_line(kv.get("CG_JOB_PRIVATE_TARGET", ""))
 
             rec = {
                 "job_id": jid,
                 "state": state,
-                "phase": kv.get("CG_JOB_PHASE_LABEL", ""),
+                "phase": sanitize_single_line(kv.get("CG_JOB_PHASE_LABEL", "")),
                 "scan_type": kv.get("CG_JOB_SCAN_TYPE", "path"),
                 "current": _to_int(kv.get("CG_JOB_CURRENT", "0"), 0),
                 "total": _to_int(kv.get("CG_JOB_TOTAL", "0"), 0),
                 "super_pid": super_pid,
                 "engine_pid": _to_int(kv.get("CG_JOB_ENGINE_PID", "0"), 0),
                 "owner_uid": owner_uid,
-                "session_user": kv.get("CG_JOB_SESSION_USER", ""),
-                "public_scope": kv.get("CG_JOB_PUBLIC_SCOPE", ""),
+                "session_user": sanitize_single_line(kv.get("CG_JOB_SESSION_USER", "")),
+                "public_scope": sanitize_single_line(kv.get("CG_JOB_PUBLIC_SCOPE", "")),
                 "private_target": priv_target,
                 "started_epoch": _to_int(kv.get("CG_JOB_STARTED_EPOCH", "0"), 0),
                 "paused_epoch": _to_int(kv.get("CG_JOB_PAUSED_EPOCH", "0"), 0),
                 "hold_until_epoch": hold_until,
-                "result": kv.get("CG_JOB_RESULT", ""),
+                "result": sanitize_single_line(kv.get("CG_JOB_RESULT", "")),
+                "trusted_source": (jdir == paths.jobs_dir),
             }
             if jid in by_id:
                 # Enriquecer private_target desde copia ~/.cache manteniendo datos frescos
@@ -675,13 +707,8 @@ def compute_shield_state(
     downloads_excluded_warning: bool = False,
     jobs: list = None,
 ) -> str:
-    if (jobs and len(jobs) > 0) or activity.get("state") in ACTIVE_JOB_STATES:
-        return "scanning"
-
-    if quarantine_active_items > 0:
-        return "threat"
-
-    if history:
+    has_active_threat = quarantine_active_items > 0
+    if not has_active_threat and history:
         latest_scan = next(
             (
                 r
@@ -696,7 +723,32 @@ def compute_shield_state(
             except ValueError:
                 threats = 0
             if threats > 0 and iso_to_epoch(latest_scan.get("timestamp", "")) > threat_ack_epoch:
-                return "threat"
+                has_active_threat = True
+
+    has_trusted_scanning = bool(
+        jobs
+        and any(
+            jb.get("state") in ACTIVE_JOB_STATES and jb.get("trusted_source", True)
+            for jb in jobs
+        )
+    ) or (
+        not jobs
+        and activity.get("state") in ACTIVE_JOB_STATES
+        and activity.get("trusted_source", True)
+    )
+
+    has_any_scanning = bool(
+        jobs and any(jb.get("state") in ACTIVE_JOB_STATES for jb in jobs)
+    ) or (activity.get("state") in ACTIVE_JOB_STATES)
+
+    if has_trusted_scanning:
+        return "scanning"
+
+    if has_active_threat:
+        return "threat"
+
+    if has_any_scanning:
+        return "scanning"
 
     if pause.get("active", False):
         return "paused"
@@ -1296,6 +1348,7 @@ class StateManager:
                     "paused_epoch": 0,
                     "hold_until_epoch": 0,
                     "result": "",
+                    "trusted_source": activity.get("trusted_source", True),
                 }
             ]
         elif jobs and activity.get("state") == "idle":
@@ -1309,6 +1362,7 @@ class StateManager:
                 "owner_uid": j0["owner_uid"],
                 "public_scope": j0["public_scope"],
                 "private_target": j0["private_target"],
+                "trusted_source": j0.get("trusted_source", True),
             }
 
         pause = parse_pause_live(self.paths)
@@ -1439,6 +1493,20 @@ def run_self_check(paths: GuardPaths) -> int:
         != "scanning"
     ):
         errors.append("Estado scanning no tuvo prioridad máxima")
+    if (
+        compute_shield_state(
+            {"state": "idle"},
+            {"active": False},
+            {"stale": False},
+            [{"timestamp": "2099-01-01T00:00:00Z", "event_type": "path", "threats_found": "1"}],
+            threat_ack_epoch=100,
+            jobs=[{"job_id": "J-20990101000000-abcdef", "state": "scanning", "trusted_source": False}],
+        )
+        != "threat"
+    ):
+        errors.append("Job no confiable (~/.cache) no debe enmascarar estado threat")
+    if sanitize_single_line("doc_\u202efdp.exe") != "doc_fdp.exe":
+        errors.append("sanitize_single_line no eliminó carácter Unicode Bidi RTLO (U+202E)")
 
     # Validar visibilidad
     if compute_visibility("always", "active") is not True:
@@ -1909,7 +1977,7 @@ class ControlCenterWindow:
                 parts = line.split(None, 6)
                 if len(parts) < 7:
                     parts.extend([""] * (7 - len(parts)))
-                self.quar_store.append(parts[:7])
+                self.quar_store.append([sanitize_single_line(p) for p in parts[:7]])
                 count += 1
             self.lbl_quar_status.set_text(f"{count} registro(s) encontrado(s).")
 
@@ -2033,7 +2101,13 @@ class ControlCenterWindow:
         self.wl_store.clear()
         for row in read_whitelist_rows(self.app.paths):
             self.wl_store.append(
-                [row["sha256"], row["size_bytes"], row["added_iso"], row["label"], row["orig_qid"]]
+                [
+                    sanitize_single_line(row["sha256"]),
+                    sanitize_single_line(row["size_bytes"]),
+                    sanitize_single_line(row["added_iso"]),
+                    sanitize_single_line(row["label"]),
+                    sanitize_single_line(row["orig_qid"]),
+                ]
             )
 
     def _on_wl_revoke(self, _btn):
@@ -2244,16 +2318,23 @@ class ControlCenterWindow:
 
         self.rt_store.clear()
         for d in pstat.get("realtime_watch_dirs", []):
-            self.rt_store.append([d])
+            self.rt_store.append([sanitize_single_line(d)])
 
         self.sched_store.clear()
         for d in pstat.get("scheduled_targets", []):
-            self.sched_store.append([d])
+            self.sched_store.append([sanitize_single_line(d)])
 
         self.excl_store.clear()
         for row in read_exclusions_rows(self.app.paths):
             self.excl_store.append(
-                [row["enabled"], row["rule_id"], row["scope"], row["kind"], row["pattern"], row["label"]]
+                [
+                    row["enabled"],
+                    sanitize_single_line(row["rule_id"]),
+                    sanitize_single_line(row["scope"]),
+                    sanitize_single_line(row["kind"]),
+                    sanitize_single_line(row["pattern"]),
+                    sanitize_single_line(row["label"]),
+                ]
             )
 
         role_info = fetch_role_exclusions(self.app.paths)
@@ -2413,14 +2494,14 @@ class ControlCenterWindow:
         for r in read_history_rows(self.app.paths, limit=50):
             self.hist_store.append(
                 [
-                    r["timestamp"],
-                    r["event_type"],
-                    r["owner_uid"],
-                    r["public_scope"],
-                    r["files_scanned"],
-                    r["threats_found"],
-                    r["duration_sec"],
-                    r["result"],
+                    sanitize_single_line(r["timestamp"]),
+                    sanitize_single_line(r["event_type"]),
+                    sanitize_single_line(r["owner_uid"]),
+                    sanitize_single_line(r["public_scope"]),
+                    sanitize_single_line(r["files_scanned"]),
+                    sanitize_single_line(r["threats_found"]),
+                    sanitize_single_line(r["duration_sec"]),
+                    sanitize_single_line(r["result"]),
                 ]
             )
 
@@ -2823,9 +2904,10 @@ class TrayApplication:
         if devices:
             for dev in devices:
                 mp = dev.get("mountpoint", "")
-                lbl = dev.get("label") or os.path.basename(mp)
-                sz = dev.get("size", "?")
-                it = Gtk.MenuItem(label=f"Escanear {lbl} [{sz}] ({mp})")
+                lbl = sanitize_single_line(dev.get("label") or os.path.basename(mp))
+                sz = sanitize_single_line(dev.get("size", "?"))
+                safe_mp = sanitize_single_line(mp)
+                it = Gtk.MenuItem(label=f"Escanear {lbl} [{sz}] ({safe_mp})")
                 it.connect("activate", lambda _w, target=mp: self.launch_scan_device(target))
                 usb_sub.append(it)
         else:
@@ -3349,10 +3431,11 @@ class TrayApplication:
         cmb = Gtk.ComboBoxText()
         for dev in devices:
             mp = dev.get("mountpoint", "")
-            lbl = dev.get("label") or os.path.basename(mp)
-            sz = dev.get("size", "?")
-            fs = dev.get("fstype", "")
-            cmb.append(mp, f"{lbl}  [{sz} {fs}]  —  {mp}")
+            lbl = sanitize_single_line(dev.get("label") or os.path.basename(mp))
+            sz = sanitize_single_line(dev.get("size", "?"))
+            fs = sanitize_single_line(dev.get("fstype", ""))
+            safe_mp = sanitize_single_line(mp)
+            cmb.append(mp, f"{lbl}  [{sz} {fs}]  —  {safe_mp}")
         cmb.set_active(0)
         box.add(cmb)
         dlg.show_all()

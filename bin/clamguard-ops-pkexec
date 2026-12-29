@@ -180,27 +180,89 @@ case "$ACTION" in
     [[ $# -ge 1 && $# -le 2 ]] || { cg_log_error "Uso: quarantine-isolate-verified <B64URL_PATH> [B64URL_THREAT]"; exit 64; }
     DEC_PATH=""
     _cg_ops_decode_safe_path "$1" DEC_PATH || exit 64
-    if [[ -L "$DEC_PATH" || ! -f "$DEC_PATH" ]]; then
-      cg_log_error "Objetivo no válido para aislamiento verificado."
+    if cg_path_has_symlink_ancestor "$DEC_PATH" || [[ -L "$DEC_PATH" || ! -f "$DEC_PATH" ]]; then
+      cg_log_error "Objetivo no válido para aislamiento verificado (symlink o inexistente)."
       exit 1
     fi
-    # Zero-Trust: verificar independientemente con ClamAV que el archivo está infectado (rc=1)
-    # para que ningún script de usuario pueda abusar de Nivel 1 para borrar archivos limpios.
+
+    ORIG_DIR="$(cd -- "$(dirname -- "$DEC_PATH")" && pwd -P)"
+    ORIG_ABS_PATH="${ORIG_DIR}/$(basename -- "$DEC_PATH")"
+
+    REAL_OWNER_UID="$(stat -c '%u' -- "$ORIG_ABS_PATH" 2>/dev/null || echo -1)"
+    FILE_OWNER_UID="$REAL_OWNER_UID"
+    FILE_OWNER_USER="$(stat -c '%U' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "")"
+    FILE_ORIG_MODE="$(stat -c '%a' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "600")"
+    FILE_NLINK="$(stat -c '%h' -- "$ORIG_ABS_PATH" 2>/dev/null || echo 0)"
+    FILE_DEV_INO="$(stat -c '%d:%i' -- "$ORIG_ABS_PATH" 2>/dev/null || echo "")"
+
+    if [[ "$SANDBOX_MODE" == "true" && -n "${CG_SANDBOX_FILE_OWNER_UID:-}" && "${CG_SANDBOX_FILE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+      FILE_OWNER_UID="$CG_SANDBOX_FILE_OWNER_UID"
+    fi
+
+    if [[ "$CALLER_UID" != "0" && "$FILE_OWNER_UID" != "$CALLER_UID" ]]; then
+      cg_log_error "Acceso denegado: el archivo pertenece al UID ${FILE_OWNER_UID} (invocador: ${CALLER_UID})."
+      exit 126
+    fi
+
+    if [[ ! "$FILE_NLINK" =~ ^[0-9]+$ ]] || (( FILE_NLINK != 1 )); then
+      cg_log_error "Aislamiento rechazado: enlaces físicos múltiples detectados (nlink=${FILE_NLINK})."
+      exit 126
+    fi
+
+    # Anti-TOCTOU (ADR-017 / HotFix 20): mover a staging privado 0700 antes de invocar ClamAV
+    cg_ensure_safe_run_dir || exit $?
+    STAGE_DIR="$(mktemp -d "${CG_RUN_PRIV_TMP_DIR}/isostage.XXXXXX")"
+    chmod 0700 "$STAGE_DIR"
+    STAGE_FILE="${STAGE_DIR}/target.bin"
+
+    _cg_ops_rollback_staged() {
+      if [[ -f "$STAGE_FILE" && ! -L "$STAGE_FILE" ]]; then
+        if ! cg_path_has_symlink_ancestor "$ORIG_ABS_PATH" && [[ ! -e "$ORIG_ABS_PATH" && ! -L "$ORIG_ABS_PATH" ]]; then
+          mv -n -T -- "$STAGE_FILE" "$ORIG_ABS_PATH" 2>/dev/null || true
+        fi
+      fi
+      rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+    }
+
+    if ! mv -n -T -- "$ORIG_ABS_PATH" "$STAGE_FILE" 2>/dev/null || [[ -e "$ORIG_ABS_PATH" || ! -f "$STAGE_FILE" || -L "$STAGE_FILE" ]]; then
+      rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+      cg_log_error "No se pudo trasladar de forma segura el objetivo al área de staging."
+      exit 1
+    fi
+
+    STAGED_UID="$(stat -c '%u' -- "$STAGE_FILE" 2>/dev/null || echo -1)"
+    STAGED_NLINK="$(stat -c '%h' -- "$STAGE_FILE" 2>/dev/null || echo 0)"
+    STAGED_DEV_INO="$(stat -c '%d:%i' -- "$STAGE_FILE" 2>/dev/null || echo "")"
+    if [[ ! "$STAGED_NLINK" =~ ^[0-9]+$ ]] || (( STAGED_NLINK != 1 )) || [[ "$STAGED_UID" != "$REAL_OWNER_UID" ]]; then
+      _cg_ops_rollback_staged
+      cg_log_error "Aislamiento abortado: anomalía de integridad detectada tras mover a staging."
+      exit 126
+    fi
+    if [[ "${STAGED_DEV_INO%%:*}" == "${FILE_DEV_INO%%:*}" && "$STAGED_DEV_INO" != "$FILE_DEV_INO" ]]; then
+      _cg_ops_rollback_staged
+      cg_log_error "Aislamiento abortado: cambio de inodo detectado durante staging (TOCTOU)."
+      exit 126
+    fi
+
+    # Zero-Trust: verificar independientemente con ClamAV sobre el archivo inmutable en staging
     VER_OUT=""
     VER_RC=0
     if command -v clamdscan >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]]; then
-      VER_OUT="$(clamdscan --fdpass --no-summary -- "$DEC_PATH" 2>&1)" || VER_RC=$?
+      VER_OUT="$(clamdscan --fdpass --no-summary -- "$STAGE_FILE" 2>&1)" || VER_RC=$?
     elif command -v clamscan >/dev/null 2>&1; then
-      VER_OUT="$(clamscan --no-summary -- "$DEC_PATH" 2>&1)" || VER_RC=$?
+      VER_OUT="$(clamscan --no-summary -- "$STAGE_FILE" 2>&1)" || VER_RC=$?
     else
+      _cg_ops_rollback_staged
       cg_log_error "Motor ClamAV no disponible para verificación."
       exit 2
     fi
     if (( VER_RC != 1 )); then
-      cg_log_error "Aislamiento rechazado: ClamAV no confirmó amenaza en '${DEC_PATH}' (rc=${VER_RC})."
+      _cg_ops_rollback_staged
+      cg_log_error "Aislamiento rechazado: ClamAV no confirmó amenaza en '$(cg_sanitize_display_text "$ORIG_ABS_PATH")' (rc=${VER_RC})."
       exit 126
     fi
-    if cg_whitelist_is_trusted_file "$DEC_PATH"; then
+    if cg_whitelist_is_trusted_file "$STAGE_FILE"; then
+      _cg_ops_rollback_staged
       cg_log_info "Archivo en lista blanca SHA-256; se omite aislamiento."
       exit 0
     fi
@@ -211,7 +273,18 @@ case "$ACTION" in
       _wf="${VER_OUT% FOUND*}"
       THREAT_NAME="${_wf##*: }"
     fi
-    cg_quarantine_isolate --print-qid "$DEC_PATH" "${THREAT_NAME:-Detected-Malware}" "manual"
+    ISO_RC=0
+    cg_quarantine_isolate --print-qid \
+      --orig-path "$ORIG_ABS_PATH" \
+      --orig-uid "$FILE_OWNER_UID" \
+      --orig-user "$FILE_OWNER_USER" \
+      --orig-mode "$FILE_ORIG_MODE" \
+      "$STAGE_FILE" "${THREAT_NAME:-Detected-Malware}" "manual" || ISO_RC=$?
+    if (( ISO_RC != 0 )); then
+      _cg_ops_rollback_staged
+      exit "$ISO_RC"
+    fi
+    rm -rf -- "$STAGE_DIR" 2>/dev/null || true
     ;;
 
   scan-incremental)

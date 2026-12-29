@@ -688,6 +688,110 @@ cg_b64url_decode_to_var() {
   printf -v "$out_var" '%s' "$decoded"
 }
 
+# ------------------------------------------------------------------------------
+# Sanitización Unicode Bidi (RTLO) y controles de visualización (ADR-017 / HotFix 20)
+# ------------------------------------------------------------------------------
+cg_strip_bidi() {
+  local s="${1:-}"
+  local b
+  for b in \
+    $'\xe2\x80\x8e' $'\xe2\x80\x8f' \
+    $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae' \
+    $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9' \
+    $'\xd8\x9c'; do
+    s="${s//"$b"/}"
+  done
+  printf '%s' "$s"
+}
+
+cg_sanitize_display_text() {
+  local s
+  s="$(cg_strip_bidi "${1:-}")"
+  s="$(printf '%s' "$s" | tr '\t\r\n' '   ' | LC_ALL=C tr -d '\001-\010\013\014\016-\037\177')"
+  printf '%s' "$s"
+}
+
+cg_sanitize_multiline_text() {
+  local s
+  s="$(cg_strip_bidi "${1:-}")"
+  s="$(printf '%s' "$s" | LC_ALL=C tr -d '\001-\010\013\014\015\016-\037\177')"
+  printf '%s' "$s"
+}
+
+# ------------------------------------------------------------------------------
+# Validación canónica anti-symlink y rutas críticas del SO (ADR-017 / HotFix 20)
+# ------------------------------------------------------------------------------
+cg_path_to_logical() {
+  local raw="${1:-}"
+  local prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  if [[ -n "$prefix" && "$raw" == "${prefix}"/* ]]; then
+    raw="${raw#"$prefix"}"
+  elif [[ -n "$prefix" && "$raw" == "$prefix" ]]; then
+    raw="/"
+  fi
+
+  while [[ "$raw" == *"//"* ]]; do
+    raw="${raw//\/\//\/}"
+  done
+  if [[ "$raw" != "/" ]]; then
+    raw="${raw%/}"
+  fi
+  printf '%s\n' "$raw"
+}
+
+cg_is_critical_os_path() {
+  local raw="${1:-}"
+  [[ -n "$raw" ]] || return 0
+
+  local norm="$raw"
+  while [[ "$norm" == *"//"* ]]; do
+    norm="${norm//\/\//\/}"
+  done
+  [[ "$norm" != "/" ]] && norm="${norm%/}"
+
+  local logical
+  logical="$(cg_path_to_logical "$norm")"
+
+  local p
+  for p in "$norm" "$logical"; do
+    [[ -n "$p" ]] || continue
+    # Permitir explícitamente montajes extraíbles de usuario en /run/media/<user>/<vol>
+    if [[ "$p" == /run/media/*/* ]]; then
+      continue
+    fi
+    case "$p" in
+      /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/libx32|/libx32/*|/boot|/boot/*|/root|/root/*|/var/spool/cron|/var/spool/cron/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/var/quarantine|/var/quarantine/*|/var/lib/clamav|/var/lib/clamav/*|/var/lib/clamguard|/var/lib/clamguard/*|/var/tmp/clamguard|/var/tmp/clamguard/*)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+cg_path_has_symlink_ancestor() {
+  local target="${1:-}"
+  [[ "$target" == /* ]] || return 0
+
+  local cur="" comp
+  local -a parts=()
+  IFS='/' read -r -a parts <<< "${target#/}"
+  local idx last_idx=$(( ${#parts[@]} - 1 ))
+  for (( idx = 0; idx <= last_idx; idx++ )); do
+    comp="${parts[$idx]}"
+    [[ -n "$comp" ]] || continue
+    cur="${cur}/${comp}"
+    if [[ -L "$cur" ]]; then
+      return 0
+    fi
+    if (( idx < last_idx )) && [[ -e "$cur" && ! -d "$cur" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Inicializar rutas y colores al cargar el módulo
 cg_setup_colors
 cg_init_paths

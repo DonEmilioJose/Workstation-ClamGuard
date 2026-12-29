@@ -55,16 +55,16 @@ _cg_paths_to_physical() {
 
 _cg_paths_has_ctrl_chars() {
   local s="${1:-}"
-  [[ "$s" == *$'\n'* || "$s" == *$'\r'* || "$s" == *$'\t'* ]]
+  [[ "$s" == *$'\n'* || "$s" == *$'\r'* || "$s" == *$'\t'* || "$(cg_strip_bidi "$s")" != "$s" ]]
 }
 
 # ------------------------------------------------------------------------------
-# Guardrails Zero-Trust (ADR-008 D30)
+# Guardrails Zero-Trust (ADR-008 D30 + ADR-017 / HotFix 20)
 # ------------------------------------------------------------------------------
 cg_paths_validate_watch_dir() {
   local raw="${1:-}"
   if [[ -z "$raw" ]] || _cg_paths_has_ctrl_chars "$raw"; then
-    cg_log_error "Ruta de vigilancia inválida (vacía o con caracteres de control)."
+    cg_log_error "Ruta de vigilancia inválida (vacía o con caracteres de control/Bidi)."
     return 1
   fi
   if [[ "$raw" == *"/../"* || "$raw" == *"/.." || "$raw" == "../"* || "$raw" == ".." ]]; then
@@ -85,11 +85,20 @@ cg_paths_validate_watch_dir() {
   fi
 
   case "$logical" in
-    /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/var/tmp/clamguard|/var/tmp/clamguard/*|/var/quarantine|/var/quarantine/*|/var/lib/clamav|/var/lib/clamav/*|/var/lib/clamguard|/var/lib/clamguard/*)
+    /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/libx32|/libx32/*|/boot|/boot/*|/root|/root/*|/var/spool/cron|/var/spool/cron/*|/var/tmp/clamguard|/var/tmp/clamguard/*|/var/quarantine|/var/quarantine/*|/var/lib/clamav|/var/lib/clamav/*|/var/lib/clamguard|/var/lib/clamguard/*)
       cg_log_error "Guardrail Zero-Trust: ruta bloqueada para vigilancia ('${logical}')."
       return 1
       ;;
   esac
+
+  local phys
+  phys="$(_cg_paths_to_physical "$logical")"
+  if [[ -e "$phys" || -L "$phys" ]]; then
+    if cg_path_has_symlink_ancestor "$phys"; then
+      cg_log_error "Guardrail Zero-Trust: ruta de vigilancia con enlace simbólico rechazada ('${logical}')."
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -159,7 +168,7 @@ cg_exclusions_validate_rule_id() {
 }
 
 # ------------------------------------------------------------------------------
-# Descubrimiento XDG Descargas/Downloads multi-usuario (ADR-008 D27)
+# Descubrimiento XDG Descargas/Downloads multi-usuario (ADR-008 D27 + ADR-017)
 # ------------------------------------------------------------------------------
 cg_paths_discover_xdg_downloads() {
   cg_init_paths
@@ -169,15 +178,16 @@ cg_paths_discover_xdg_downloads() {
 
   [[ -d "$home_root" ]] || return 0
 
-  local uhome uname udirs line raw_dl logical_dl phys_dl
+  local uhome uname udirs line raw_dl logical_dl phys_dl canon_phys canon_logical item
   shopt -s nullglob
   for uhome in "${home_root}"/*; do
     [[ -d "$uhome" && ! -L "$uhome" ]] || continue
     uname="$(basename "$uhome")"
+    local -a user_dls=()
     logical_dl=""
 
     udirs="${uhome}/.config/user-dirs.dirs"
-    if [[ -f "$udirs" && ! -L "$udirs" && -r "$udirs" ]]; then
+    if [[ -d "${uhome}/.config" && ! -L "${uhome}/.config" && -f "$udirs" && ! -L "$udirs" && -r "$udirs" ]]; then
       while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         [[ "$line" == XDG_DOWNLOAD_DIR=* ]] || continue
@@ -185,25 +195,37 @@ cg_paths_discover_xdg_downloads() {
         if [[ "$raw_dl" == \"*\" && ${#raw_dl} -ge 2 ]]; then
           raw_dl="${raw_dl:1:${#raw_dl}-2}"
         fi
+        if [[ -z "$raw_dl" || "$raw_dl" == *".."* ]] || _cg_paths_has_ctrl_chars "$raw_dl"; then
+          break
+        fi
+        raw_dl="${raw_dl//\$\{HOME\}/\/home\/${uname}}"
         raw_dl="${raw_dl//\$HOME/\/home\/${uname}}"
         logical_dl="$(_cg_paths_to_logical "$raw_dl")"
+        if [[ "$logical_dl" == "/home/${uname}/"* && "$logical_dl" != "/home/${uname}" ]]; then
+          phys_dl="$(_cg_paths_to_physical "$logical_dl")"
+          if [[ -d "$phys_dl" && ! -L "$phys_dl" ]] && ! cg_path_has_symlink_ancestor "$phys_dl"; then
+            canon_phys="$(cd -- "$phys_dl" 2>/dev/null && pwd -P || true)"
+            canon_logical="$(_cg_paths_to_logical "$canon_phys")"
+            if [[ -n "$canon_phys" && "$canon_logical" == "$logical_dl" && "$canon_logical" == "/home/${uname}/"* ]]; then
+              _cg_paths_append_unique user_dls "$logical_dl"
+            fi
+          fi
+        fi
         break
       done < "$udirs"
     fi
 
-    if [[ -n "$logical_dl" ]]; then
-      phys_dl="$(_cg_paths_to_physical "$logical_dl")"
-      if [[ -d "$phys_dl" ]]; then
-        printf '%s\n' "$logical_dl"
-        continue
-      fi
+    # Anti-señuelo (ADR-017 / HotFix 20): incluir siempre ~/Descargas y ~/Downloads reales si existen
+    if [[ -d "${uhome}/Descargas" && ! -L "${uhome}/Descargas" ]]; then
+      _cg_paths_append_unique user_dls "/home/${uname}/Descargas"
+    fi
+    if [[ -d "${uhome}/Downloads" && ! -L "${uhome}/Downloads" ]]; then
+      _cg_paths_append_unique user_dls "/home/${uname}/Downloads"
     fi
 
-    if [[ -d "${uhome}/Descargas" ]]; then
-      printf '/home/%s/Descargas\n' "$uname"
-    elif [[ -d "${uhome}/Downloads" ]]; then
-      printf '/home/%s/Downloads\n' "$uname"
-    fi
+    for item in "${user_dls[@]}"; do
+      printf '%s\n' "$item"
+    done
   done
   shopt -u nullglob
 }

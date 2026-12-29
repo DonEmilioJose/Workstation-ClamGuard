@@ -312,7 +312,7 @@ assert_not_contains "$STATUS_JSON" '"last_scan": "never"' "status --json reporta
 # Verificar notificaciones multi-sesión loginctl en evento de amenaza
 assert_file_contains "${MOCK_LOG_DIR}/notify-send.log" "USER=alice UID=1000" "Notificación amenaza enviada a alice (x11, all)"
 assert_file_contains "${MOCK_LOG_DIR}/notify-send.log" "USER=bob UID=1001" "Notificación amenaza enviada a bob (wayland, threats-only)"
-assert_file_not_contains "${MOCK_LOG_DIR}/notify-send.log" "USER=carol" "Notificación suprimida para carol (silent)"
+assert_file_contains "${MOCK_LOG_DIR}/notify-send.log" "USER=carol UID=1002" "Notificación crítica de amenaza entregada a carol incluso en silent (HotFix 020 / ADR-017)"
 assert_file_not_contains "${MOCK_LOG_DIR}/notify-send.log" "USER=dave" "Sesión TTY no gráfica (dave) ignorada"
 
 # ------------------------------------------------------------------------------
