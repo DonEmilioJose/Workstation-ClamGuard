@@ -159,11 +159,14 @@ class GuardPaths:
         self.pause_persist_file = self.etc_dir / "pause.conf"
         self.whitelist_file = self.etc_dir / "whitelist.tsv"
         self.exclusions_file = self.etc_dir / "exclusions.tsv"
+        self.allowed_signers_etc = self.etc_dir / "allowed_signers"
+        self.allowed_signers_share = Path(f"{prefix}/usr/local/share/clamguard/allowed_signers")
 
         self.run_dir = Path(f"{prefix}/var/tmp/clamguard")
         self.jobs_dir = self.run_dir / "jobs"
         self.activity_file = self.run_dir / "activity.state"
         self.pause_runtime_file = self.run_dir / "pause.state"
+        self.update_cache_file = self.run_dir / "update-check.state"
 
         self.state_dir = Path(f"{prefix}/var/lib/clamguard")
         self.history_file = self.state_dir / "history.tsv"
@@ -175,6 +178,7 @@ class GuardPaths:
         self.user_cache_dir = self.user_home / ".cache/clamguard"
         self.user_jobs_dir = self.user_cache_dir / "jobs"
         self.user_activity_file = self.user_cache_dir / "activity.state"
+        self.user_update_cache_file = self.user_cache_dir / "update-check.state"
         self.user_history_file = self.user_cache_dir / "history.tsv"
         self.threat_ack_file = self.user_cache_dir / "threat_ack.epoch"
 
@@ -1069,6 +1073,96 @@ def read_build_metadata(paths: GuardPaths) -> tuple:
     return ver, commit
 
 
+def read_full_build_commit(paths: GuardPaths) -> str:
+    candidates = (
+        Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
+        Path("/usr/local/share/clamguard/BUILD_INFO"),
+    )
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                for ln in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("CG_BUILD_COMMIT="):
+                        val = ln.split("=", 1)[1].strip().strip('"')
+                        if val:
+                            return val
+            except OSError:
+                pass
+    return "unknown"
+
+
+def has_active_ssh_signers(paths: GuardPaths) -> bool:
+    candidates = [paths.allowed_signers_etc, paths.allowed_signers_share]
+    if not paths.prefix or (
+        not paths.allowed_signers_etc.is_file()
+        and not paths.allowed_signers_share.is_file()
+    ):
+        candidates.append(paths.repo_root / "etc/allowed_signers")
+    for cand in candidates:
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if s and not s.startswith("#"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def parse_update_state(paths: GuardPaths) -> dict:
+    cfg = parse_kv_file(paths.config_file)
+    mode = cfg.get("CG_AUTO_UPDATE_MODE", "notify")
+    if mode not in ("notify", "unattended", "manual"):
+        mode = "notify"
+    try:
+        ttl_hours = int(cfg.get("CG_UPDATE_CHECK_TTL_HOURS", "6") or "6")
+    except ValueError:
+        ttl_hours = 6
+    if ttl_hours <= 0:
+        ttl_hours = 6
+
+    best_epoch = 0
+    best_data = {}
+    for fp, require_root in (
+        (paths.update_cache_file, True),
+        (paths.user_update_cache_file, False),
+    ):
+        try:
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            if require_root and not paths.prefix and fp.stat().st_uid != 0:
+                continue
+            kv = parse_kv_file(fp)
+            ep = int(kv.get("CG_UPD_CHECKED_EPOCH", "0") or "0")
+            if ep > best_epoch:
+                best_epoch = ep
+                best_data = kv
+        except (OSError, ValueError):
+            continue
+
+    local_commit = read_full_build_commit(paths)
+    remote_commit = best_data.get("CG_UPD_REMOTE_COMMIT", "")
+    is_valid_remote = bool(re.fullmatch(r"[0-9a-f]{40}", remote_commit))
+    update_available = bool(
+        is_valid_remote and local_commit != "unknown" and remote_commit != local_commit
+    )
+    now = int(time.time())
+    is_fresh = bool(best_epoch > 0 and 0 <= (now - best_epoch) < ttl_hours * 3600)
+    return {
+        "mode": mode,
+        "ttl_hours": ttl_hours,
+        "checked_epoch": best_epoch,
+        "checked_iso": best_data.get("CG_UPD_CHECKED_ISO", "never"),
+        "local_commit": local_commit,
+        "remote_commit": remote_commit if is_valid_remote else "",
+        "update_available": update_available,
+        "is_fresh": is_fresh,
+        "signers_ok": has_active_ssh_signers(paths),
+    }
+
+
 def format_diagnostic_report(
     paths: GuardPaths, action: str = "", rc=None, detail: str = ""
 ) -> str:
@@ -1411,6 +1505,7 @@ class StateManager:
             "activity": activity,
             "jobs": jobs,
             "user_prefs": user_prefs,
+            "update_info": parse_update_state(self.paths),
             "history_count": len(history),
         }
         snap["tooltip"] = compute_tooltip(snap)
@@ -1513,6 +1608,13 @@ def run_self_check(paths: GuardPaths) -> int:
         errors.append("Job no confiable (~/.cache) no debe enmascarar estado threat")
     if sanitize_single_line("doc_\u202efdp.exe") != "doc_fdp.exe":
         errors.append("sanitize_single_line no eliminó carácter Unicode Bidi RTLO (U+202E)")
+
+    # Validar parse_update_state y escudo verde intacto ante actualización de app (ADR-021)
+    upd_st = parse_update_state(paths)
+    if upd_st.get("mode") not in ("notify", "unattended", "manual"):
+        errors.append("parse_update_state devolvió modo inválido")
+    if compute_shield_state({"state": "idle"}, {"active": False}, {"stale": False}, []) != "active":
+        errors.append("Escudo verde debe permanecer intacto ante actualización de app")
 
     # Validar visibilidad
     if compute_visibility("always", "active") is not True:
@@ -1776,6 +1878,18 @@ class ControlCenterWindow:
 
         ms_frame.add(ms_grid)
         vbox.pack_start(ms_frame, False, False, 0)
+
+        # Banner discreto de actualización disponible (1 clic sin contraseña con firma SSH — ADR-021)
+        self.update_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.update_box.set_no_show_all(True)
+        self.lbl_update_banner = Gtk.Label()
+        self.lbl_update_banner.set_xalign(0.0)
+        self.btn_update_now = Gtk.Button(label="Actualizar ahora")
+        self.btn_update_now.set_tooltip_text("Instala la actualización firmada con SSH en 1 paso sin contraseña")
+        self.btn_update_now.connect("clicked", lambda *_: self.app.apply_update_one_click(parent=self.window))
+        self.update_box.pack_start(self.lbl_update_banner, True, True, 0)
+        self.update_box.pack_end(self.btn_update_now, False, False, 0)
+        vbox.pack_start(self.update_box, False, False, 0)
 
         # Banner de pausa
         self.pause_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2493,6 +2607,29 @@ class ControlCenterWindow:
         pref_frame.add(grid)
         vbox.pack_start(pref_frame, False, False, 0)
 
+        # Política de auto-actualizaciones del sistema (Polkit Nivel 3 — ADR-021)
+        upd_frame = Gtk.Frame(label="Actualizaciones de la Suite (Política del Sistema — Polkit)")
+        upd_grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        upd_grid.set_border_width(10)
+
+        upd_grid.attach(Gtk.Label(label="Modo de actualización:", xalign=0.0), 0, 0, 1, 1)
+        self.cmb_auto_update_mode = Gtk.ComboBoxText()
+        for k, v in (
+            ("notify", "Notificar y actualizar en 1 clic sin contraseña (recomendado)"),
+            ("unattended", "Automática desatendida en segundo plano (firmada SSH)"),
+            ("manual", "Manual (sin comprobaciones automáticas)"),
+        ):
+            self.cmb_auto_update_mode.append(k, v)
+        self.cmb_auto_update_mode.set_active_id("notify")
+        upd_grid.attach(self.cmb_auto_update_mode, 1, 0, 1, 1)
+
+        btn_apply_upd_mode = Gtk.Button(label="Aplicar modo")
+        btn_apply_upd_mode.connect("clicked", self._on_apply_auto_update_mode)
+        upd_grid.attach(btn_apply_upd_mode, 2, 0, 1, 1)
+
+        upd_frame.add(upd_grid)
+        vbox.pack_start(upd_frame, False, False, 0)
+
         self.notebook.append_page(vbox, Gtk.Label(label="Historial y Preferencias"))
 
     def reload_history(self):
@@ -2523,6 +2660,10 @@ class ControlCenterWindow:
         except Exception as exc:
             self.app.show_error("No se pudieron guardar las preferencias", str(exc), parent=self.window)
 
+    def _on_apply_auto_update_mode(self, _btn):
+        mode = self.cmb_auto_update_mode.get_active_id() or "notify"
+        self.app.run_admin_action("update-set-mode", mode, parent=self.window)
+
     def update_from_snapshot(self, snap: dict):
         state = snap["shield_state"]
         icon_path = snap["icon_path"]
@@ -2550,6 +2691,22 @@ class ControlCenterWindow:
             txt = format_milestone_cell(milestones.get(ms_key, {}), ms_key)
             ms_lbl.set_text(txt)
             ms_lbl.set_tooltip_text(txt)
+
+        # Banner actualización disponible (ADR-021 — sin alterar escudo verde)
+        upd_info = snap.get("update_info", {})
+        if upd_info.get("update_available"):
+            rem_short = (upd_info.get("remote_commit") or "")[:12]
+            self.lbl_update_banner.set_markup(
+                f"<b>⬆ Actualización disponible:</b> nueva compilación <code>{GLib.markup_escape_text(rem_short)}</code> lista para instalar."
+            )
+            self.update_box.set_visible(True)
+        else:
+            self.update_box.set_visible(False)
+
+        upd_mode = upd_info.get("mode", "notify")
+        if getattr(self, "cmb_auto_update_mode", None) is not None:
+            if self.cmb_auto_update_mode.get_active_id() != upd_mode:
+                self.cmb_auto_update_mode.set_active_id(upd_mode)
 
         # Banner pausa
         pause = snap.get("pause", {})
@@ -2673,6 +2830,8 @@ class TrayApplication:
         self._debounce_need_full = False
         self._pause_timer_id = 0
         self._hold_timer_id = 0
+        self._upd_check_inflight = False
+        self._startup_upd_timer_id = 0
 
         self.control_center = None
         self.menu = Gtk.Menu()
@@ -2689,6 +2848,9 @@ class TrayApplication:
 
         if self.open_cc_on_start:
             GLib.idle_add(self.open_control_center)
+
+        # Retraso suave de 15 s tras iniciar sesión para no competir con el arranque en equipos antiguos (ADR-021)
+        self._startup_upd_timer_id = GLib.timeout_add_seconds(15, self._on_startup_update_check)
 
     def _init_tray_icon(self):
         if HAS_XAPP:
@@ -2860,6 +3022,12 @@ class TrayApplication:
         add_label_item(f"Workstation ClamGuard — {STATE_LABELS_ES.get(state, state)}")
         sig_short = format_signatures_summary(sigs, include_limit=False)
         add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {sig_short}")
+        upd_info = snap.get("update_info", {})
+        if upd_info.get("update_available"):
+            rem_short = (upd_info.get("remote_commit") or "")[:12]
+            mi_upd_now = Gtk.MenuItem(label=f"⬆ Actualizar Workstation-ClamGuard ahora ({rem_short})…")
+            mi_upd_now.connect("activate", lambda *_: self.apply_update_one_click())
+            self.menu.append(mi_upd_now)
         self.menu.append(Gtk.SeparatorMenuItem())
 
         jobs = snap.get("jobs", [])
@@ -3019,10 +3187,44 @@ class TrayApplication:
         Gtk.main_quit()
 
     # -- Acciones interactivas --
+    def _on_startup_update_check(self):
+        self._startup_upd_timer_id = 0
+        self.maybe_refresh_update_cache_async()
+        return False
+
+    def maybe_refresh_update_cache_async(self):
+        upd = self.current_snapshot.get("update_info", {})
+        if upd.get("mode") == "manual" or upd.get("is_fresh") or self._upd_check_inflight:
+            return
+        self._upd_check_inflight = True
+
+        def _done(_rc, _out, _err):
+            self._upd_check_inflight = False
+            self.refresh_ui(refresh_status=False)
+
+        run_async_command(
+            [self.paths.cli_bin, "update", "--refresh-cache", "--quiet", "--if-stale"],
+            on_done=_done,
+        )
+
+    def apply_update_one_click(self, parent=None):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+        if self.control_center is not None and self.control_center.window.get_visible():
+            try:
+                self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
+                self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+        if has_active_ssh_signers(self.paths):
+            self.run_ops_action("self-update-signed", label="self-update", parent=parent_win)
+        else:
+            self.run_admin_action("self-update", parent=parent_win)
+
     def open_control_center(self):
         if self.control_center is None:
             self.control_center = ControlCenterWindow(self)
         self.control_center.present_window()
+        self.maybe_refresh_update_cache_async()
         return False
 
     def confirm_dialog(self, title: str, message: str, parent=None) -> bool:
@@ -3074,22 +3276,21 @@ class TrayApplication:
                     parent=parent_win,
                 )
                 return
+            prompt_note = (
+                "(Se instalará en 1 paso sin contraseña tras verificar la firma criptográfica SSH; la interfaz se reiniciará automáticamente.)"
+                if data.get("ssh_signers_configured")
+                else "(Se solicitará autorización de administrador Polkit y la interfaz se reiniciará automáticamente.)"
+            )
             if self.confirm_dialog(
                 "Actualización disponible",
                 f"Hay una nueva versión disponible en {repo_url}.\n\n"
                 f"Compilación local:  {loc}\n"
                 f"Compilación remota: {rem}\n\n"
                 "¿Deseas descargar, validar e instalar la actualización ahora?\n"
-                "(Se solicitará autorización de administrador Polkit y la interfaz se reiniciará automáticamente.)",
+                f"{prompt_note}",
                 parent=parent_win,
             ):
-                if self.control_center is not None and self.control_center.window.get_visible():
-                    try:
-                        self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
-                        self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
-                    except OSError:
-                        pass
-                self.run_admin_action("self-update")
+                self.apply_update_one_click(parent=parent_win)
 
         run_async_command([self.paths.cli_bin, "update", "--check", "--json"], on_done=_done)
 

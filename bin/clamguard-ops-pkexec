@@ -46,7 +46,7 @@ fi
 # Invariante 2: Sanitización estricta de argumentos (sin metacaracteres ni '..')
 # ------------------------------------------------------------------------------
 if [[ $# -lt 1 ]]; then
-  printf '[❌] Uso: clamguard-ops-pkexec <signatures-update|fangfrisch-sync|self-test|pause-resume|quarantine-list|quarantine-verify|quarantine-restore|quarantine-delete|quarantine-isolate-verified|scan-incremental|scan-full|scan-path|scan-usb|scan-device|scan-system|job-pause|job-resume|job-cancel> [ARGS]\n' >&2
+  printf '[❌] Uso: clamguard-ops-pkexec <signatures-update|fangfrisch-sync|self-test|self-update-signed|pause-resume|quarantine-list|quarantine-verify|quarantine-restore|quarantine-delete|quarantine-isolate-verified|scan-incremental|scan-full|scan-path|scan-usb|scan-device|scan-system|job-pause|job-resume|job-cancel> [ARGS]\n' >&2
   exit 64
 fi
 
@@ -108,6 +108,8 @@ source "${CG_LIB_DIR}/scanner.sh"
 source "${CG_LIB_DIR}/usb_guard.sh"
 # shellcheck source=lib/plugins.sh
 source "${CG_LIB_DIR}/plugins.sh"
+# shellcheck source=lib/updater.sh
+source "${CG_LIB_DIR}/updater.sh"
 
 _cg_ops_decode_safe_path() {
   local b64u="$1"
@@ -138,6 +140,11 @@ case "$ACTION" in
   self-test)
     [[ $# -eq 0 ]] || exit 64
     cg_self_test
+    ;;
+
+  self-update-signed)
+    [[ $# -eq 0 ]] || { cg_log_error "Uso: self-update-signed (no admite argumentos)"; exit 64; }
+    cg_update_apply --require-signed
     ;;
 
   pause-resume)

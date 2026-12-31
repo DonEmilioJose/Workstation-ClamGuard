@@ -54,6 +54,21 @@ _cg_tui_header() {
     printf '  Escaneos: Inc=%s | Semanal=%s | Sistema(/)=%s\n' \
       "${CG_MS_INCREMENTAL_TS:-never}" "${CG_MS_FULL_TS:-never}" "${CG_MS_SYSTEM_TS:-never}"
   fi
+  if declare -F cg_update_cache_read >/dev/null 2>&1; then
+    cg_update_cache_read
+    if [[ "${CG_UPD_AVAILABLE:-false}" == "true" ]]; then
+      printf '  %s[!] Actualización disponible: %s -> %s (Opción 13 para instalar en 1 paso)%s\n' \
+        "${CG_CLR_YELLOW}" "${CG_BUILD_COMMIT:0:12}" "${CG_UPD_REMOTE_COMMIT:0:12}" "${CG_CLR_RESET}"
+    fi
+    if [[ "${CG_AUTO_UPDATE_MODE:-notify}" != "manual" && "${_CG_TUI_BG_UPD_CHECKED:-0}" != "1" ]]; then
+      if ! cg_update_cache_is_fresh; then
+        _CG_TUI_BG_UPD_CHECKED=1
+        if [[ ( -t 0 && -t 1 ) || "${CG_TUI_FORCE_BG_CHECK:-0}" == "1" ]]; then
+          ( cg_update_refresh_cache --quiet --if-stale >/dev/null 2>&1 || true ) &
+        fi
+      fi
+    fi
+  fi
   printf '%s--------------------------------------------------------------------%s\n' "${CG_CLR_DIM}" "${CG_CLR_RESET}"
   printf '  1) Ver estado completo del sistema (status)\n'
   printf '  2) Listar perfiles y cuotas adaptativas (profile list)\n'
@@ -261,12 +276,18 @@ cg_tui_main() {
         _cg_tui_pause
         ;;
       13)
-        printf 'Actualización — 1) Comprobar si hay nueva versión  2) Descargar y actualizar ahora : '
+        printf 'Actualización (modo actual: %s) — 1) Comprobar ahora  2) Actualizar ahora (1 paso)  3) Configurar modo (notify/unattended/manual) : ' "${CG_AUTO_UPDATE_MODE:-notify}"
         IFS= read -r sub || break
         sub="${sub%$'\r'}"
         case "$sub" in
           1|check) cg_cmd_update --check || true ;;
           2|apply) cg_cmd_update --apply || true ;;
+          3|mode)
+            printf 'Modo de actualización [notify / unattended / manual]: '
+            IFS= read -r arg || break
+            arg="${arg%$'\r'}"
+            [[ -n "$arg" ]] && { cg_cmd_update --mode "$arg" || true; }
+            ;;
           *)       cg_log_warn "Opción de actualización no reconocida." ;;
         esac
         _cg_tui_pause

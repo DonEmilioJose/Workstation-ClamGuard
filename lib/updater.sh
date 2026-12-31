@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# lib/updater.sh — Información "Acerca de" y Actualización desde Repositorio Git
-# SPDX-License-Identifier: GPL-2.0-or-later | ADR-014
+# lib/updater.sh — Información "Acerca de", Caché TTL Ultraligera y Auto-Actualización SSH
+# SPDX-License-Identifier: GPL-2.0-or-later | ADR-014 / ADR-016 / ADR-017 / ADR-021
 # ==============================================================================
 
 [[ -n "${_CG_UPDATER_LOADED:-}" ]] && return 0
@@ -93,28 +93,42 @@ cg_about_show() {
 }
 
 # ------------------------------------------------------------------------------
-# Verificación criptográfica SSH nativa (allowed_signers) — ADR-017 / Fase 21
+# Verificación criptográfica SSH nativa (allowed_signers) — ADR-017 / ADR-021
 # ------------------------------------------------------------------------------
 cg_resolve_allowed_signers_file() {
   cg_init_paths
+  if [[ -n "${CG_ALLOWED_SIGNERS_FILE:-}" ]]; then
+    if [[ -f "$CG_ALLOWED_SIGNERS_FILE" && ! -L "$CG_ALLOWED_SIGNERS_FILE" && -r "$CG_ALLOWED_SIGNERS_FILE" ]] \
+       && grep -Eqv '^[[:space:]]*(#|$)' "$CG_ALLOWED_SIGNERS_FILE" 2>/dev/null; then
+      printf '%s\n' "$CG_ALLOWED_SIGNERS_FILE"
+      return 0
+    fi
+    return 1
+  fi
+
   local repo_root cand
   repo_root="$(cg_repo_root)"
-  for cand in \
-    "${CG_ALLOWED_SIGNERS_FILE:-}" \
-    "${CG_ALLOWED_SIGNERS_ETC}" \
-    "${CG_ALLOWED_SIGNERS_SHARE}" \
-    "${repo_root}/etc/allowed_signers"; do
+  for cand in "${CG_ALLOWED_SIGNERS_ETC}" "${CG_ALLOWED_SIGNERS_SHARE}"; do
     [[ -n "$cand" && -f "$cand" && ! -L "$cand" && -r "$cand" ]] || continue
     if grep -Eqv '^[[:space:]]*(#|$)' "$cand" 2>/dev/null; then
       printf '%s\n' "$cand"
       return 0
     fi
   done
+
+  if [[ -z "${CG_ROOT_PREFIX:-}" || ( ! -f "$CG_ALLOWED_SIGNERS_ETC" && ! -f "$CG_ALLOWED_SIGNERS_SHARE" ) ]]; then
+    cand="${repo_root}/etc/allowed_signers"
+    if [[ -f "$cand" && ! -L "$cand" && -r "$cand" ]] && grep -Eqv '^[[:space:]]*(#|$)' "$cand" 2>/dev/null; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
   return 1
 }
 
 cg_update_verify_commit_ssh() {
   local repo_dir="${1:-}"
+  local pinned_signers="${2:-}"
   [[ -n "$repo_dir" && -d "${repo_dir}/.git" ]] || return 65
 
   if ! command -v ssh-keygen >/dev/null 2>&1; then
@@ -122,14 +136,21 @@ cg_update_verify_commit_ssh() {
     return 65
   fi
 
-  local signers_file=""
-  if ! signers_file="$(cg_resolve_allowed_signers_file)"; then
-    cg_log_error "Verificación SSH rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC}). Enrola una clave pública SSH o confirma explícitamente con 'clamguard update --allow-unsigned'."
+  local signers_file="$pinned_signers"
+  if [[ -z "$signers_file" ]]; then
+    if ! signers_file="$(cg_resolve_allowed_signers_file)"; then
+      cg_log_error "Verificación SSH rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC}). Enrola una clave pública SSH o confirma explícitamente con 'clamguard update --allow-unsigned'."
+      return 65
+    fi
+  fi
+
+  if [[ -L "$signers_file" || ! -f "$signers_file" || ! -r "$signers_file" ]]; then
+    cg_log_error "Verificación SSH rechazada: archivo allowed_signers inválido ('${signers_file}')."
     return 65
   fi
 
-  if [[ -L "$signers_file" || ! -f "$signers_file" ]]; then
-    cg_log_error "Verificación SSH rechazada: archivo allowed_signers inválido ('${signers_file}')."
+  if ! grep -Eqv '^[[:space:]]*(#|$)' "$signers_file" 2>/dev/null; then
+    cg_log_error "Verificación SSH rechazada: archivo allowed_signers sin claves activas ('${signers_file}')."
     return 65
   fi
 
@@ -156,11 +177,225 @@ cg_update_verify_commit_ssh() {
   return 0
 }
 
-cg_update_check() {
-  local json_mode="false"
+# ------------------------------------------------------------------------------
+# Caché TTL ultraligera (< 300 bytes, 0 ms lectura Bash, < 1 KiB red) — ADR-021
+# ------------------------------------------------------------------------------
+_cg_update_user_cache_file() {
+  local uhome="${CG_SANDBOX_USER_HOME:-${HOME:-}}"
+  [[ -n "$uhome" ]] || uhome="/tmp"
+  printf '%s/.cache/clamguard/update-check.state\n' "${uhome%/}"
+}
+
+_cg_update_parse_cache_file() {
+  local filepath="${1:-}"
+  local require_root_owner="${2:-false}"
+  [[ -n "$filepath" && -f "$filepath" && ! -L "$filepath" && -r "$filepath" ]] || return 1
+
+  if [[ "$require_root_owner" == "true" && -z "${CG_ROOT_PREFIX:-}" ]]; then
+    local f_uid
+    f_uid="$(stat -c '%u' -- "$filepath" 2>/dev/null || echo 1)"
+    [[ "$f_uid" == "0" ]] || return 1
+  fi
+
+  _CG_TMP_UPD_EPOCH=0
+  _CG_TMP_UPD_ISO="never"
+  _CG_TMP_UPD_LOCAL=""
+  _CG_TMP_UPD_REMOTE=""
+  _CG_TMP_UPD_AVAIL="false"
+  _CG_TMP_UPD_SIGNERS="false"
+
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    case "$key" in
+      CG_UPD_CHECKED_EPOCH) [[ "$val" =~ ^[0-9]+$ ]] && _CG_TMP_UPD_EPOCH="$val" ;;
+      CG_UPD_CHECKED_ISO)   _CG_TMP_UPD_ISO="$val" ;;
+      CG_UPD_LOCAL_COMMIT)  _CG_TMP_UPD_LOCAL="$val" ;;
+      CG_UPD_REMOTE_COMMIT) _CG_TMP_UPD_REMOTE="$val" ;;
+      CG_UPD_AVAILABLE)     _CG_TMP_UPD_AVAIL="$val" ;;
+      CG_UPD_SIGNERS_OK)    _CG_TMP_UPD_SIGNERS="$val" ;;
+    esac
+  done < "$filepath"
+
+  (( _CG_TMP_UPD_EPOCH > 0 )) || return 1
+  return 0
+}
+
+cg_update_cache_read() {
+  cg_init_paths
+  cg_read_build_info
+
+  CG_UPD_CHECKED_EPOCH=0
+  CG_UPD_CHECKED_ISO="never"
+  CG_UPD_LOCAL_COMMIT="$CG_BUILD_COMMIT"
+  CG_UPD_REMOTE_COMMIT=""
+  CG_UPD_AVAILABLE="false"
+  CG_UPD_SIGNERS_OK="false"
+
+  local best_epoch=0
+  local best_iso="never"
+  local best_remote=""
+
+  if _cg_update_parse_cache_file "$CG_UPDATE_CACHE_FILE" "true"; then
+    best_epoch="$_CG_TMP_UPD_EPOCH"
+    best_iso="$_CG_TMP_UPD_ISO"
+    best_remote="$_CG_TMP_UPD_REMOTE"
+  fi
+
+  local ucache
+  ucache="$(_cg_update_user_cache_file)"
+  if [[ "$ucache" != "$CG_UPDATE_CACHE_FILE" ]] && _cg_update_parse_cache_file "$ucache" "false"; then
+    if (( _CG_TMP_UPD_EPOCH > best_epoch )); then
+      best_epoch="$_CG_TMP_UPD_EPOCH"
+      best_iso="$_CG_TMP_UPD_ISO"
+      best_remote="$_CG_TMP_UPD_REMOTE"
+    fi
+  fi
+
+  CG_UPD_CHECKED_EPOCH="$best_epoch"
+  CG_UPD_CHECKED_ISO="$best_iso"
+  CG_UPD_REMOTE_COMMIT="$best_remote"
+  CG_UPD_LOCAL_COMMIT="$CG_BUILD_COMMIT"
+  cg_resolve_allowed_signers_file >/dev/null 2>&1 && CG_UPD_SIGNERS_OK="true"
+
+  if [[ "$CG_UPD_REMOTE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    if [[ "$CG_BUILD_COMMIT" == "$CG_UPD_REMOTE_COMMIT" ]]; then
+      CG_UPD_AVAILABLE="false"
+    else
+      CG_UPD_AVAILABLE="true"
+    fi
+  else
+    CG_UPD_AVAILABLE="false"
+  fi
+  return 0
+}
+
+cg_update_cache_is_fresh() {
+  local ttl_h="${CG_UPDATE_CHECK_TTL_HOURS:-6}"
+  [[ "$ttl_h" =~ ^[0-9]+$ ]] || ttl_h=6
+  (( ttl_h > 0 )) || return 1
+  [[ "${CG_UPD_CHECKED_EPOCH:-0}" =~ ^[0-9]+$ ]] || return 1
+  (( CG_UPD_CHECKED_EPOCH > 0 )) || return 1
+
+  local now_ep age_sec
+  now_ep="$(date -u '+%s')"
+  age_sec=$(( now_ep - CG_UPD_CHECKED_EPOCH ))
+  (( age_sec >= 0 && age_sec < ttl_h * 3600 ))
+}
+
+cg_update_cache_write() {
+  local remote_commit="${1:-}"
+  [[ "$remote_commit" =~ ^[0-9a-f]{40}$ ]] || return 1
+
+  cg_init_paths
+  cg_read_build_info
+
+  local now_ep now_iso avail="true" signers_ok="false"
+  now_ep="$(date -u '+%s')"
+  now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  [[ "$CG_BUILD_COMMIT" == "$remote_commit" ]] && avail="false"
+  cg_resolve_allowed_signers_file >/dev/null 2>&1 && signers_ok="true"
+
+  local target_file="" target_dir="" mode="0600"
+  if cg_is_root; then
+    cg_ensure_safe_run_dir || return $?
+    target_file="$CG_UPDATE_CACHE_FILE"
+    target_dir="$CG_RUN_DIR"
+    mode="0644"
+  else
+    target_file="$(_cg_update_user_cache_file)"
+    target_dir="$(dirname "$target_file")"
+    mkdir -p "$target_dir" 2>/dev/null || return 1
+    chmod 0700 "$target_dir" 2>/dev/null || true
+    mode="0600"
+  fi
+
+  local tmp_f=""
+  tmp_f="$(mktemp "${target_dir}/.updcache.XXXXXX" 2>/dev/null)" || return 1
+  cat > "$tmp_f" <<EOF
+CG_UPD_CHECKED_EPOCH="${now_ep}"
+CG_UPD_CHECKED_ISO="${now_iso}"
+CG_UPD_LOCAL_COMMIT="${CG_BUILD_COMMIT}"
+CG_UPD_REMOTE_COMMIT="${remote_commit}"
+CG_UPD_AVAILABLE="${avail}"
+CG_UPD_SIGNERS_OK="${signers_ok}"
+EOF
+  chmod "$mode" "$tmp_f" 2>/dev/null || true
+  mv -f "$tmp_f" "$target_file" 2>/dev/null || { rm -f "$tmp_f" 2>/dev/null || true; return 1; }
+
+  CG_UPD_CHECKED_EPOCH="$now_ep"
+  CG_UPD_CHECKED_ISO="$now_iso"
+  CG_UPD_LOCAL_COMMIT="$CG_BUILD_COMMIT"
+  CG_UPD_REMOTE_COMMIT="$remote_commit"
+  CG_UPD_AVAILABLE="$avail"
+  CG_UPD_SIGNERS_OK="$signers_ok"
+  return 0
+}
+
+_cg_update_ls_remote_fast() {
+  command -v git >/dev/null 2>&1 || return 1
+  local remote_line=""
+  if command -v timeout >/dev/null 2>&1; then
+    remote_line="$(GIT_TERMINAL_PROMPT=0 timeout 4 git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
+  else
+    remote_line="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
+  fi
+  local sha="${remote_line%%[[:space:]]*}"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s\n' "$sha"
+  return 0
+}
+
+cg_update_refresh_cache() {
+  local quiet="false"
+  local if_stale="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --json) json_mode="true" ;;
+      --quiet)    quiet="true" ;;
+      --if-stale) if_stale="true" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'update --refresh-cache': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  cg_load_config
+  if [[ "$if_stale" == "true" ]]; then
+    cg_update_cache_read
+    if cg_update_cache_is_fresh && [[ "$CG_UPD_REMOTE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+      return 0
+    fi
+  fi
+
+  local remote_commit=""
+  if ! remote_commit="$(_cg_update_ls_remote_fast)"; then
+    if [[ "$quiet" != "true" ]]; then
+      cg_log_warn "No se pudo consultar el repositorio remoto (${CG_REPO_GIT_URL})."
+    fi
+    return 1
+  fi
+
+  cg_update_cache_write "$remote_commit" || return 1
+  return 0
+}
+
+cg_update_check() {
+  local json_mode="false"
+  local cached_mode="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json)   json_mode="true" ;;
+      --cached) cached_mode="true" ;;
       *)
         cg_log_error "Opción no reconocida para 'update --check': $1"
         return 1
@@ -169,28 +404,41 @@ cg_update_check() {
     shift
   done
 
+  cg_load_config
   cg_read_build_info
-  if ! command -v git >/dev/null 2>&1; then
-    if [[ "$json_mode" == "true" ]]; then
-      printf '{"ok": false, "error": "git no está instalado en el sistema."}\n'
-    else
-      cg_log_error "No se encontró 'git' en PATH para comprobar actualizaciones."
+
+  local remote_commit="" from_cache="false" checked_epoch=0
+  if [[ "$cached_mode" == "true" ]]; then
+    cg_update_cache_read
+    if cg_update_cache_is_fresh && [[ "$CG_UPD_REMOTE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+      remote_commit="$CG_UPD_REMOTE_COMMIT"
+      checked_epoch="$CG_UPD_CHECKED_EPOCH"
+      from_cache="true"
     fi
-    return 1
   fi
 
-  local remote_line="" remote_commit=""
-  remote_line="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
-  remote_commit="${remote_line%%[[:space:]]*}"
-
-  if [[ ! "$remote_commit" =~ ^[0-9a-f]{40}$ ]]; then
-    if [[ "$json_mode" == "true" ]]; then
-      printf '{"ok": false, "error": "No se pudo consultar el repositorio remoto (%s).", "repo_url": "%s"}\n' \
-        "$(cg_json_escape "$CG_REPO_GIT_URL")" "$(cg_json_escape "$CG_REPO_URL")"
-    else
-      cg_log_error "No se pudo consultar el repositorio remoto (${CG_REPO_GIT_URL}). Verifica tu conexión a Internet."
+  if [[ -z "$remote_commit" ]]; then
+    if ! command -v git >/dev/null 2>&1; then
+      if [[ "$json_mode" == "true" ]]; then
+        printf '{"ok": false, "error": "git no está instalado en el sistema."}\n'
+      else
+        cg_log_error "No se encontró 'git' en PATH para comprobar actualizaciones."
+      fi
+      return 1
     fi
-    return 1
+
+    if ! remote_commit="$(_cg_update_ls_remote_fast)"; then
+      if [[ "$json_mode" == "true" ]]; then
+        printf '{"ok": false, "error": "No se pudo consultar el repositorio remoto (%s).", "repo_url": "%s"}\n' \
+          "$(cg_json_escape "$CG_REPO_GIT_URL")" "$(cg_json_escape "$CG_REPO_URL")"
+      else
+        cg_log_error "No se pudo consultar el repositorio remoto (${CG_REPO_GIT_URL}). Verifica tu conexión a Internet."
+      fi
+      return 1
+    fi
+
+    cg_update_cache_write "$remote_commit" || true
+    checked_epoch="${CG_UPD_CHECKED_EPOCH:-$(date -u '+%s')}"
   fi
 
   local update_avail="true" status_lbl="update_available"
@@ -202,12 +450,19 @@ cg_update_check() {
   local ssh_signers_ok="false"
   cg_resolve_allowed_signers_file >/dev/null 2>&1 && ssh_signers_ok="true"
 
+  local ttl_h="${CG_UPDATE_CHECK_TTL_HOURS:-6}"
+  [[ "$ttl_h" =~ ^[0-9]+$ ]] || ttl_h=6
+
   if [[ "$json_mode" == "true" ]]; then
     printf '{\n'
     printf '  "ok": true,\n'
     printf '  "status": "%s",\n' "$status_lbl"
     printf '  "update_available": %s,\n' "$update_avail"
     printf '  "ssh_signers_configured": %s,\n' "$ssh_signers_ok"
+    printf '  "auto_update_mode": "%s",\n' "$(cg_json_escape "${CG_AUTO_UPDATE_MODE:-notify}")"
+    printf '  "ttl_hours": %s,\n' "$ttl_h"
+    printf '  "checked_epoch": %s,\n' "$checked_epoch"
+    printf '  "from_cache": %s,\n' "$from_cache"
     printf '  "version": "%s",\n' "$(cg_json_escape "$CG_BUILD_VERSION")"
     printf '  "local_commit": "%s",\n' "$(cg_json_escape "$CG_BUILD_COMMIT")"
     printf '  "remote_commit": "%s",\n' "$(cg_json_escape "$remote_commit")"
@@ -228,9 +483,11 @@ cg_update_check() {
 
 cg_update_apply() {
   local allow_unsigned="false"
+  local require_signed="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --allow-unsigned) allow_unsigned="true" ;;
+      --require-signed) require_signed="true" ;;
       *)
         cg_log_error "Opción no reconocida para 'cg_update_apply': $1"
         return 1
@@ -239,8 +496,21 @@ cg_update_apply() {
     shift
   done
 
+  if [[ "$require_signed" == "true" && "$allow_unsigned" == "true" ]]; then
+    cg_log_error "Conflicto de seguridad: --allow-unsigned está prohibido bajo --require-signed."
+    return 64
+  fi
+
   if ! cg_is_root; then
     local helper=""
+    if [[ "$allow_unsigned" != "true" ]] \
+       && cg_resolve_allowed_signers_file >/dev/null 2>&1 \
+       && declare -F _cg_resolve_ops_pkexec_helper >/dev/null 2>&1 \
+       && helper="$(_cg_resolve_ops_pkexec_helper 2>/dev/null)" \
+       && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+      cg_exec_elevated ops "$helper" self-update-signed
+      return $?
+    fi
     if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
        && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
        && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
@@ -265,15 +535,42 @@ cg_update_apply() {
   cg_load_config
   cg_ensure_safe_run_dir || return $?
 
+  # Pin de raíz de confianza en el host ANTES de clonar (nunca usar allowed_signers del staging)
+  local pinned_signers=""
+  if [[ "$allow_unsigned" != "true" ]]; then
+    if ! command -v ssh-keygen >/dev/null 2>&1; then
+      cg_log_error "Verificación SSH rechazada: 'ssh-keygen' (OpenSSH) no está disponible en PATH."
+      return 65
+    fi
+    if ! pinned_signers="$(cg_resolve_allowed_signers_file)"; then
+      cg_log_error "Verificación SSH rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC}). Enrola una clave pública SSH o confirma explícitamente con 'clamguard update --allow-unsigned'."
+      return 65
+    fi
+  fi
+
+  # Bloqueo exclusivo anti-concurrencia (ADR-021)
+  local lock_fd=""
+  exec {lock_fd}>"$CG_UPDATE_LOCK_FILE"
+  if ! flock -n "$lock_fd"; then
+    exec {lock_fd}>&-
+    cg_log_warn "Ya existe una actualización de Workstation-ClamGuard en curso."
+    return 29
+  fi
+
   local upd_job_id=""
   if declare -F cg_job_create >/dev/null 2>&1; then
-    cg_job_create "updating" "self-update" "3" "0" "self-update" "" "$$" "Actualizando Workstation-ClamGuard…" || return $?
+    if ! cg_job_create "updating" "self-update" "3" "0" "self-update" "" "$$" "Actualizando Workstation-ClamGuard…"; then
+      local jrc=$?
+      exec {lock_fd}>&-
+      return "$jrc"
+    fi
     upd_job_id="$CG_CURRENT_JOB_ID"
   fi
 
   local stage_dir=""
   if ! stage_dir="$(mktemp -d "${CG_RUN_PRIV_TMP_DIR}/selfupdate.XXXXXX" 2>/dev/null)"; then
     [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "0" "0" "error"
+    exec {lock_fd}>&-
     cg_log_error "Fallo temprano: no se pudo crear directorio temporal de actualización en '${CG_RUN_PRIV_TMP_DIR}'."
     return 28
   fi
@@ -282,20 +579,22 @@ cg_update_apply() {
   cg_log_step "Descargando última versión de ${CG_APP_NAME} desde ${CG_REPO_GIT_URL} (${CG_REPO_BRANCH})..."
   [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando repositorio…"
 
-  if ! GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "${stage_dir}/repo" >/dev/null 2>&1; then
+  if ! GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "${stage_dir}/repo" >/dev/null 2>&1; then
     rm -rf "$stage_dir"
     [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+    exec {lock_fd}>&-
     cg_log_error "Error al clonar el repositorio remoto (${CG_REPO_GIT_URL})."
     return 1
   fi
 
-  # Verificación criptográfica SSH fail-closed antes de validar/instalar (ADR-017 / Fase 21)
+  # Verificación criptográfica SSH fail-closed contra allowed_signers anclado en el host (ADR-017/ADR-021)
   if [[ "$allow_unsigned" != "true" ]]; then
     local sig_rc=0
-    cg_update_verify_commit_ssh "${stage_dir}/repo" || sig_rc=$?
+    cg_update_verify_commit_ssh "${stage_dir}/repo" "$pinned_signers" || sig_rc=$?
     if (( sig_rc != 0 )); then
       rm -rf "$stage_dir"
       [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+      exec {lock_fd}>&-
       return "$sig_rc"
     fi
   else
@@ -307,6 +606,7 @@ cg_update_apply() {
   if [[ ! -x "${stage_dir}/repo/bin/clamguard" ]]; then
     rm -rf "$stage_dir"
     [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "2" "0" "error"
+    exec {lock_fd}>&-
     cg_log_error "Actualización abortada: falta 'bin/clamguard' en el repositorio descargado."
     return 1
   fi
@@ -314,6 +614,7 @@ cg_update_apply() {
   if ! bash -n "${stage_dir}/repo/bin/"* "${stage_dir}/repo/lib/"*.sh 2>/dev/null; then
     rm -rf "$stage_dir"
     [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "2" "0" "error"
+    exec {lock_fd}>&-
     cg_log_error "Actualización abortada: error de sintaxis Bash detectado en la versión descargada."
     return 1
   fi
@@ -322,6 +623,7 @@ cg_update_apply() {
     if ! python3 -m py_compile "${stage_dir}/repo/desktop/clamguard-tray" 2>/dev/null; then
       rm -rf "$stage_dir"
       [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "2" "0" "error"
+      exec {lock_fd}>&-
       cg_log_error "Actualización abortada: error de sintaxis Python en desktop/clamguard-tray."
       return 1
     fi
@@ -330,6 +632,12 @@ cg_update_apply() {
 
   local cur_profile="${CG_ACTIVE_PROFILE:-auto}"
   local cur_role="${CG_ACTIVE_ROLE:-office}"
+  local -a install_args=(--profile "$cur_profile" --role "$cur_role" --yes)
+  if [[ -f "${stage_dir}/repo/lib/pkg_manager.sh" ]] \
+     && grep -Fq -- '--skip-apt-if-present' "${stage_dir}/repo/lib/pkg_manager.sh" 2>/dev/null; then
+    install_args+=(--skip-apt-if-present)
+  fi
+
   [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "3" "0" "updated"
 
   cg_log_step "Instalando nueva versión preservando perfil=${cur_profile} y rol=${cur_role}..."
@@ -343,7 +651,7 @@ cg_update_apply() {
       upd_log="${CG_RUN_PRIV_TMP_DIR}/self-update.log"
     fi
     CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
-      --profile "$cur_profile" --role "$cur_role" --yes </dev/null >"$upd_log" 2>&1 || inst_rc=$?
+      "${install_args[@]}" </dev/null >"$upd_log" 2>&1 || inst_rc=$?
     if (( inst_rc != 0 )); then
       tail -n 25 "$upd_log" >&2 2>/dev/null || true
       if declare -F cg_notify_send >/dev/null 2>&1; then
@@ -354,9 +662,10 @@ cg_update_apply() {
     fi
   else
     CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
-      --profile "$cur_profile" --role "$cur_role" --yes || inst_rc=$?
+      "${install_args[@]}" || inst_rc=$?
   fi
   rm -rf "$stage_dir"
+  exec {lock_fd}>&-
 
   if (( inst_rc != 0 )); then
     cg_log_error "La instalación de la nueva versión finalizó con código ${inst_rc}."
@@ -364,6 +673,11 @@ cg_update_apply() {
   fi
 
   cg_read_build_info
+  if [[ "$CG_BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    cg_update_cache_write "$CG_BUILD_COMMIT" || true
+  fi
+  rm -f "$CG_UPDATE_NOTIFIED_FILE" 2>/dev/null || true
+
   if declare -F cg_notify_send >/dev/null 2>&1; then
     cg_notify_send "normal" "info" \
       "Workstation-ClamGuard actualizado" \
@@ -371,5 +685,164 @@ cg_update_apply() {
   fi
 
   cg_log_ok "${CG_APP_NAME} actualizado correctamente desde ${CG_REPO_URL}." 2>/dev/null || true
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# Gestión de modo de auto-actualización y orquestador periódico --cron (ADR-021)
+# ------------------------------------------------------------------------------
+cg_update_set_mode() {
+  local mode="${1:-}"
+  case "$mode" in
+    notify|unattended|manual) ;;
+    *)
+      cg_log_error "Modo de auto-actualización inválido: '${mode}'. Usa: notify | unattended | manual."
+      return 64
+      ;;
+  esac
+
+  if ! cg_is_root; then
+    local helper=""
+    if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
+       && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
+       && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+      cg_exec_elevated admin "$helper" update-set-mode "$mode"
+      return $?
+    fi
+    cg_require_root "update --mode" || return 1
+  fi
+
+  cg_init_paths
+  cg_set_config_key "$CG_CONFIG_FILE" "CG_AUTO_UPDATE_MODE" "$mode"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if [[ "$mode" == "manual" ]]; then
+      systemctl disable --now clamguard-update.timer >/dev/null 2>&1 || true
+    elif [[ -f "${CG_SYSTEMD_DIR}/clamguard-update.timer" ]]; then
+      if declare -F cg_pause_is_active >/dev/null 2>&1 && cg_pause_is_active "all"; then
+        cg_log_info "Pausa global activa: modo '${mode}' guardado sin arrancar timer."
+      else
+        systemctl enable --now clamguard-update.timer >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  cg_log_ok "Modo de auto-actualización establecido en '${mode}'."
+  return 0
+}
+
+_cg_update_has_active_jobs() {
+  cg_init_paths
+  if declare -F cg_activity_read >/dev/null 2>&1; then
+    cg_activity_read
+    if [[ "${CG_ACT_STATE:-idle}" != "idle" && "${CG_ACT_STATE:-idle}" != "completed" ]]; then
+      return 0
+    fi
+  fi
+
+  if [[ -d "$CG_JOBS_DIR" ]]; then
+    local jf jstate
+    shopt -s nullglob
+    for jf in "${CG_JOBS_DIR}"/*.state; do
+      [[ -f "$jf" && ! -L "$jf" ]] || continue
+      jstate="$(awk -F= '$1=="CG_JOB_STATE"{gsub(/"/,"",$2); print $2; exit}' "$jf" 2>/dev/null || true)"
+      case "$jstate" in
+        queued|preparing|scanning|scan_paused|awaiting_decision|updating|activating_realtime|self_testing|vault_op)
+          shopt -u nullglob
+          return 0
+          ;;
+      esac
+    done
+    shopt -u nullglob
+  fi
+  return 1
+}
+
+_cg_update_mem_available_kb() {
+  cg_init_paths
+  [[ -r "$CG_PROC_MEMINFO" ]] || return 1
+  local kb=""
+  kb="$(awk '$1=="MemAvailable:"{print $2; exit}' "$CG_PROC_MEMINFO" 2>/dev/null || true)"
+  [[ "$kb" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$kb"
+  return 0
+}
+
+cg_update_cron_run() {
+  cg_require_root "update --cron" || return 1
+  cg_load_config
+
+  local mode="${CG_AUTO_UPDATE_MODE:-notify}"
+  if [[ "$mode" == "manual" ]]; then
+    return 0
+  fi
+
+  if declare -F cg_pause_is_active >/dev/null 2>&1 && cg_pause_is_active "all"; then
+    cg_log_info "Pausa global activa: se omite verificación periódica de actualizaciones."
+    return 0
+  fi
+
+  if ! cg_update_refresh_cache --quiet; then
+    return 0
+  fi
+
+  cg_update_cache_read
+  if [[ "${CG_UPD_AVAILABLE:-false}" != "true" ]]; then
+    return 0
+  fi
+
+  if [[ "$mode" == "notify" ]]; then
+    local prev_sha=""
+    [[ -r "$CG_UPDATE_NOTIFIED_FILE" ]] && IFS= read -r prev_sha < "$CG_UPDATE_NOTIFIED_FILE" || true
+    prev_sha="${prev_sha%$'\r'}"
+    if [[ "$prev_sha" != "$CG_UPD_REMOTE_COMMIT" ]]; then
+      mkdir -p "$CG_STATE_DIR" 2>/dev/null || true
+      printf '%s\n' "$CG_UPD_REMOTE_COMMIT" > "$CG_UPDATE_NOTIFIED_FILE" 2>/dev/null || true
+      chmod 0644 "$CG_UPDATE_NOTIFIED_FILE" 2>/dev/null || true
+      if declare -F cg_notify_send >/dev/null 2>&1; then
+        cg_notify_send "normal" "info" \
+          "Actualización disponible de Workstation-ClamGuard" \
+          "Nueva compilación (${CG_UPD_REMOTE_COMMIT:0:12}) lista para instalar en 1 clic sin contraseña." || true
+      fi
+    fi
+    return 0
+  fi
+
+  if [[ "$mode" == "unattended" ]]; then
+    # Guardrail 1: no interrumpir análisis activos o en pausa
+    if _cg_update_has_active_jobs; then
+      cg_log_info "Auto-actualización pospuesta: hay tareas activas o en pausa."
+      return 0
+    fi
+
+    # Guardrail 2: respetar política de batería
+    if declare -F cg_detect_hardware >/dev/null 2>&1 && declare -F cg_compute_adaptive_quotas >/dev/null 2>&1; then
+      cg_detect_hardware
+      cg_compute_adaptive_quotas
+      if [[ "${CG_EFF_ON_BATTERY_DEFER:-false}" == "true" && "${CG_HW_HAS_BATTERY:-false}" == "true" && "${CG_HW_ON_AC:-true}" == "false" ]]; then
+        cg_log_info "Auto-actualización pospuesta: equipo operando en batería."
+        return 0
+      fi
+    fi
+
+    # Guardrail 3: proteger equipos antiguos/legados bajo presión extrema de RAM (< 256 MiB)
+    local mem_avail_kb=""
+    if mem_avail_kb="$(_cg_update_mem_available_kb)"; then
+      if (( mem_avail_kb < 262144 )); then
+        cg_log_info "Auto-actualización pospuesta: memoria libre insuficiente (${mem_avail_kb} KiB < 256 MiB)."
+        return 0
+      fi
+    fi
+
+    # Guardrail 4: firma SSH obligatoria
+    if ! cg_resolve_allowed_signers_file >/dev/null 2>&1; then
+      cg_log_warn "Auto-actualización omitida: no hay claves públicas activas en allowed_signers."
+      return 0
+    fi
+
+    CG_UNATTENDED_UPDATE=1 cg_update_apply --require-signed
+    return $?
+  fi
+
   return 0
 }

@@ -42,7 +42,7 @@ fi
 # Invariante 2: Sanitización estricta de argumentos (sin metacaracteres ni '..')
 # ------------------------------------------------------------------------------
 if [[ $# -lt 1 ]]; then
-  printf '[❌] Uso: clamguard-admin-pkexec <profile-apply|role-apply|pause-set|pause-resume|whitelist-add|whitelist-trust-qid|whitelist-remove|quarantine-purge|quarantine-list-all|signatures-update|fangfrisch-sync|scan-cancel-any|job-pause-any|job-resume-any|job-cancel-any|paths-*|exclusions-*> [ARGS]\n' >&2
+  printf '[❌] Uso: clamguard-admin-pkexec <profile-apply|role-apply|pause-set|pause-resume|whitelist-add|whitelist-trust-qid|whitelist-remove|quarantine-purge|quarantine-list-all|signatures-update|fangfrisch-sync|scan-cancel-any|job-pause-any|job-resume-any|job-cancel-any|paths-*|exclusions-*|self-update|update-set-mode> [ARGS]\n' >&2
   exit 64
 fi
 
@@ -234,6 +234,10 @@ case "$ACTION" in
       cg_log_error "Uso: self-update [--allow-unsigned]"
       exit 64
     fi
+    ;;
+  update-set-mode)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: update-set-mode <notify|unattended|manual>"; exit 64; }
+    cg_update_set_mode "$1"
     ;;
   exclusions-add)
     [[ $# -ge 2 && $# -le 3 ]] || { cg_log_error "Uso: exclusions-add <SCOPE> <B64URL_PATTERN> [B64URL_LABEL]"; exit 64; }

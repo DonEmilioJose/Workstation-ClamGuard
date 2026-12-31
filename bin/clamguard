@@ -74,8 +74,8 @@ Uso:
   clamguard <subcomando> [opciones]
 
 Subcomandos disponibles:
-  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--yes]
-      Instala la suite completa ClamAV + fangfrisch y gobierna demonios según perfil.
+  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--yes] [--skip-apt-if-present]
+      Instala la suite completa ClamAV + fangfrisch y gobierna demonios según perfil (--skip-apt-if-present omite APT si ya están instalados).
 
   uninstall [--purge-config] [--purge-quarantine]
       Detiene y elimina servicios, timers y binarios instalados (preserva config/cuarentena salvo flags).
@@ -119,8 +119,8 @@ Subcomandos disponibles:
   self-test
       Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
 
-  update [--check|--apply] [--allow-unsigned] [--json]
-      Comprueba sin contraseña o instala actualizaciones verificando firma SSH allowed_signers (Polkit admin).
+  update [--check [--cached]|--refresh-cache [--quiet]|--apply|--cron|--mode <notify|unattended|manual>] [--allow-unsigned] [--json]
+      Comprueba con caché TTL ultraligera o aplica actualizaciones firmadas SSH sin contraseña (modo desatendido opcional).
 
   about [--json]
       Muestra versión, licencia GPL-2.0-or-later, créditos y aviso legal de marcas (sin root).
@@ -277,18 +277,20 @@ cg_cmd_status() {
   local installed="false"
   [[ -f "$CG_CONFIG_FILE" ]] && installed="true"
 
-  local svc_freshclam svc_daemon svc_clamonacc svc_inc_timer svc_wk_timer
+  local svc_freshclam svc_daemon svc_clamonacc svc_inc_timer svc_wk_timer svc_upd_timer
   svc_freshclam="$(cg_query_service_state clamav-freshclam)"
   svc_daemon="$(cg_query_service_state clamav-daemon)"
   svc_clamonacc="$(cg_query_service_state clamav-clamonacc)"
   svc_inc_timer="$(cg_query_service_state clamguard-incremental.timer)"
   svc_wk_timer="$(cg_query_service_state clamguard-weekly.timer)"
+  svc_upd_timer="$(cg_query_service_state clamguard-update.timer)"
 
   cg_query_signatures_info
   cg_query_quarantine_info
   cg_pause_query
   cg_activity_read
   cg_threats_query_summary
+  cg_update_cache_read
   local last_scan
   last_scan="$(cg_query_last_scan)"
 
@@ -327,7 +329,8 @@ cg_cmd_status() {
     printf '    "clamav_daemon": "%s",\n' "$(cg_json_escape "$svc_daemon")"
     printf '    "clamav_clamonacc": "%s",\n' "$(cg_json_escape "$svc_clamonacc")"
     printf '    "incremental_timer": "%s",\n' "$(cg_json_escape "$svc_inc_timer")"
-    printf '    "weekly_timer": "%s"\n' "$(cg_json_escape "$svc_wk_timer")"
+    printf '    "weekly_timer": "%s",\n' "$(cg_json_escape "$svc_wk_timer")"
+    printf '    "update_timer": "%s"\n' "$(cg_json_escape "$svc_upd_timer")"
     printf '  },\n'
     printf '  "signatures": {\n'
     printf '    "db_files_count": %s,\n' "$CG_SIG_COUNT"
@@ -385,6 +388,14 @@ cg_cmd_status() {
     printf '    "last_threat": "%s",\n' "$(cg_json_escape "${CG_THREATS_LAST_THREAT:-}")"
     printf '    "last_action": "%s"\n' "$(cg_json_escape "${CG_THREATS_LAST_ACTION:-}")"
     printf '  },\n'
+    printf '  "auto_update": {\n'
+    printf '    "mode": "%s",\n' "$(cg_json_escape "${CG_AUTO_UPDATE_MODE:-notify}")"
+    printf '    "ttl_hours": %s,\n' "${CG_UPDATE_CHECK_TTL_HOURS:-6}"
+    printf '    "update_available": %s,\n' "$(cg_json_bool "${CG_UPD_AVAILABLE:-false}")"
+    printf '    "remote_commit": "%s",\n' "$(cg_json_escape "${CG_UPD_REMOTE_COMMIT:-}")"
+    printf '    "checked_epoch": %s,\n' "${CG_UPD_CHECKED_EPOCH:-0}"
+    printf '    "ssh_signers_configured": %s\n' "$(cg_json_bool "${CG_UPD_SIGNERS_OK:-false}")"
+    printf '  },\n'
     printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
     printf '}\n'
     return 0
@@ -410,7 +421,7 @@ cg_cmd_status() {
   printf '  freshclam:      %s\n' "$svc_freshclam"
   printf '  clamav-daemon:  %s\n' "$svc_daemon"
   printf '  clamonacc:      %s\n' "$svc_clamonacc"
-  printf '  timers:         incremental=%s | weekly=%s\n' "$svc_inc_timer" "$svc_wk_timer"
+  printf '  timers:         incremental=%s | weekly=%s | update=%s\n' "$svc_inc_timer" "$svc_wk_timer" "$svc_upd_timer"
 
   printf '\n%s[Firmas, Pausa & Cuarentena]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
   printf '  Firmas locales: %s archivos (base: %s | verificado: %s | desactualizadas: %s)\n' \
@@ -1146,13 +1157,32 @@ cg_cmd_tray() {
 }
 
 cg_cmd_update() {
-  local mode="apply"
+  local action="apply"
   local json_mode="false"
+  local cached_mode="false"
+  local quiet_mode="false"
+  local if_stale="false"
   local allow_unsigned="false"
+  local target_mode=""
+
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --check)          mode="check" ;;
-      --apply)          mode="apply" ;;
+      --check)          action="check" ;;
+      --cached)         cached_mode="true" ;;
+      --refresh-cache)  action="refresh-cache" ;;
+      --quiet)          quiet_mode="true" ;;
+      --if-stale)       if_stale="true" ;;
+      --apply)          action="apply" ;;
+      --cron)           action="cron" ;;
+      --mode)
+        action="set-mode"
+        shift
+        target_mode="${1:-}"
+        ;;
+      --mode=*)
+        action="set-mode"
+        target_mode="${1#*=}"
+        ;;
       --allow-unsigned) allow_unsigned="true" ;;
       --json)           json_mode="true" ;;
       --yes)            ;;
@@ -1164,19 +1194,33 @@ cg_cmd_update() {
     shift
   done
 
-  if [[ "$mode" == "check" ]]; then
-    if [[ "$json_mode" == "true" ]]; then
-      cg_update_check --json
-    else
-      cg_update_check
-    fi
-  else
-    if [[ "$allow_unsigned" == "true" ]]; then
-      cg_update_apply --allow-unsigned
-    else
-      cg_update_apply
-    fi
-  fi
+  case "$action" in
+    check)
+      local -a chk_args=()
+      [[ "$cached_mode" == "true" ]] && chk_args+=(--cached)
+      [[ "$json_mode" == "true" ]] && chk_args+=(--json)
+      cg_update_check "${chk_args[@]}"
+      ;;
+    refresh-cache)
+      local -a rf_args=()
+      [[ "$quiet_mode" == "true" ]] && rf_args+=(--quiet)
+      [[ "$if_stale" == "true" ]] && rf_args+=(--if-stale)
+      cg_update_refresh_cache "${rf_args[@]}"
+      ;;
+    cron)
+      cg_update_cron_run
+      ;;
+    set-mode)
+      cg_update_set_mode "$target_mode"
+      ;;
+    apply)
+      if [[ "$allow_unsigned" == "true" ]]; then
+        cg_update_apply --allow-unsigned
+      else
+        cg_update_apply
+      fi
+      ;;
+  esac
 }
 
 # ------------------------------------------------------------------------------

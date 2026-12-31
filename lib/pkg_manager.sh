@@ -51,6 +51,24 @@ readonly -a CG_APT_CLAMAV_FALLBACK_PACKAGES=(
 )
 
 # ------------------------------------------------------------------------------
+# Verificación rápida de paquetes base instalados (fast-path equipos legados — ADR-021)
+# ------------------------------------------------------------------------------
+_cg_pkg_all_base_installed() {
+  command -v dpkg-query >/dev/null 2>&1 || return 1
+
+  local pkg status
+  for pkg in "${CG_APT_CLAMAV_FALLBACK_PACKAGES[@]}"; do
+    status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
+    [[ "$status" == "install ok installed" ]] || return 1
+  done
+
+  if [[ -z "${CG_ROOT_PREFIX:-}" ]] && ! command -v pkexec >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # Instalación integral vía APT (con degradación segura si falta libclamunrar)
 # ------------------------------------------------------------------------------
 cg_pkg_install_apt() {
@@ -176,6 +194,15 @@ cg_pkg_configure_systemd_units() {
       -e "s/{{CG_CPU_QUOTA}}/${CG_EFF_CPU_QUOTA}/g" \
       "${tpl_dir}/clamguard-usb@.service.tpl" > "${CG_SYSTEMD_DIR}/clamguard-usb@.service"
     chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-usb@.service"
+  fi
+
+  if [[ -r "${tpl_dir}/clamguard-update.service.tpl" ]]; then
+    cp "${tpl_dir}/clamguard-update.service.tpl" "${CG_SYSTEMD_DIR}/clamguard-update.service"
+    chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-update.service"
+  fi
+  if [[ -r "${tpl_dir}/clamguard-update.timer" ]]; then
+    cp "${tpl_dir}/clamguard-update.timer" "${CG_SYSTEMD_DIR}/clamguard-update.timer"
+    chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-update.timer"
   fi
 
   cg_log_ok "Unidades systemd adaptativas renderizadas en ${CG_SYSTEMD_DIR} (CPUQuota=${CG_EFF_CPU_QUOTA}, Nice=${CG_EFF_NICE_LEVEL}, IOClass=${CG_EFF_IO_SCHED_CLASS})."
@@ -752,8 +779,10 @@ _cg_pkg_cleanup_legacy_runtime() {
     systemctl stop \
       clamguard-incremental.timer \
       clamguard-weekly.timer \
+      clamguard-update.timer \
       clamguard-incremental.service \
       clamguard-weekly.service \
+      clamguard-update.service \
       clamav-clamonacc \
       clamav-daemon \
       clamav-daemon.socket \
@@ -791,6 +820,7 @@ cg_pkg_install() {
   local req_profile="auto"
   local req_role="office"
   local assume_yes="false"
+  local skip_apt_if_present="false"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -810,6 +840,9 @@ cg_pkg_install() {
         ;;
       --yes|-y)
         assume_yes="true"
+        ;;
+      --skip-apt-if-present)
+        skip_apt_if_present="true"
         ;;
       *)
         cg_log_error "Opción no reconocida para 'install': $1"
@@ -867,7 +900,11 @@ cg_pkg_install() {
     esac
   fi
 
-  cg_pkg_install_apt
+  if [[ "$skip_apt_if_present" == "true" ]] && _cg_pkg_all_base_installed; then
+    cg_log_info "Paquetes base ya instalados; se omite apt-get (--skip-apt-if-present) para actualización ultraligera."
+  else
+    cg_pkg_install_apt
+  fi
 
   cg_log_step "Creando estructura de directorios y desplegando módulos..."
   mkdir -p \
@@ -1083,9 +1120,11 @@ EOF
       cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_SHARE"
       chmod 0644 "$CG_ALLOWED_SIGNERS_SHARE"
     fi
-    if [[ ! -f "$CG_ALLOWED_SIGNERS_ETC" ]]; then
-      cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_ETC"
-      chmod 0644 "$CG_ALLOWED_SIGNERS_ETC"
+    if [[ ! -f "$CG_ALLOWED_SIGNERS_ETC" ]] || ! grep -Eqv '^[[:space:]]*(#|$)' "$CG_ALLOWED_SIGNERS_ETC" 2>/dev/null; then
+      if [[ "${repo_root}/etc/allowed_signers" != "$CG_ALLOWED_SIGNERS_ETC" ]]; then
+        cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_ETC"
+        chmod 0644 "$CG_ALLOWED_SIGNERS_ETC"
+      fi
     fi
   fi
 
@@ -1116,6 +1155,14 @@ EOF
     cg_log_info "Pausa programada activa: se mantienen detenidos los timers de escaneo."
   else
     systemctl enable --now clamguard-incremental.timer clamguard-weekly.timer >/dev/null 2>&1 || true
+  fi
+
+  if [[ "${CG_AUTO_UPDATE_MODE:-notify}" == "manual" ]]; then
+    systemctl disable --now clamguard-update.timer >/dev/null 2>&1 || true
+  elif declare -F cg_pause_is_active >/dev/null 2>&1 && cg_pause_is_active "all"; then
+    cg_log_info "Pausa global activa: se omite activación de clamguard-update.timer."
+  else
+    systemctl enable --now clamguard-update.timer >/dev/null 2>&1 || true
   fi
 
   _cg_pkg_start_active_trays
@@ -1150,7 +1197,7 @@ cg_pkg_uninstall() {
 
   cg_log_step "Deteniendo timers y eliminando artefactos de Workstation-ClamGuard..."
   _cg_pkg_stop_active_trays
-  systemctl disable --now clamguard-incremental.timer clamguard-weekly.timer >/dev/null 2>&1 || true
+  systemctl disable --now clamguard-incremental.timer clamguard-weekly.timer clamguard-update.timer >/dev/null 2>&1 || true
   if declare -F cg_realtime_unsync_clamd_config >/dev/null 2>&1; then
     cg_realtime_unsync_clamd_config
   fi
