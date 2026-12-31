@@ -38,13 +38,90 @@ _cg_job_resolve_user_jobs_dir() {
   printf '%s/jobs\n' "$udir"
 }
 
+_cg_job_proc_starttime() {
+  local pid="${1:-0}"
+  [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) || { printf '0\n'; return 0; }
+  local proc_root="${CG_TEST_PROC_DIR:-/proc}"
+  local stat_f="${proc_root}/${pid}/stat"
+  if [[ -r "$stat_f" ]]; then
+    local st=""
+    st="$(awk '{ s=$0; sub(/^.*\)[[:space:]]+/, "", s); split(s, a, " "); if (a[20] ~ /^[0-9]+$/) print a[20] }' "$stat_f" 2>/dev/null || true)"
+    if [[ "$st" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$st"
+      return 0
+    fi
+  fi
+  printf '0\n'
+}
+
 _cg_job_pid_alive() {
   local pid="${1:-0}"
+  local expected_st="${2:-0}"
   [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 0 )) || return 1
   if [[ "${CG_SKIP_PID_CHECK:-0}" == "1" ]]; then
     return 0
   fi
-  kill -0 "$pid" 2>/dev/null
+
+  local proc_root="${CG_TEST_PROC_DIR:-/proc}"
+  if [[ -n "${CG_TEST_PROC_DIR:-}" ]]; then
+    [[ -r "${proc_root}/${pid}/stat" ]] || return 1
+  else
+    kill -0 "$pid" 2>/dev/null || return 1
+  fi
+
+  if [[ "$expected_st" =~ ^[0-9]+$ ]] && (( expected_st > 0 )) && [[ -r "${proc_root}/${pid}/stat" ]]; then
+    local cur_st=""
+    cur_st="$(_cg_job_proc_starttime "$pid")"
+    if [[ "$cur_st" =~ ^[0-9]+$ ]] && (( cur_st > 0 )) && [[ "$cur_st" != "$expected_st" ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_cg_job_verify_engine_pid() {
+  local pid="${1:-0}"
+  local expected_st="${2:-0}"
+  _cg_job_pid_alive "$pid" "$expected_st" || return 1
+
+  local proc_root="${CG_TEST_PROC_DIR:-/proc}"
+  local cmd_f="${proc_root}/${pid}/cmdline"
+  if [[ -r "$cmd_f" ]]; then
+    local cmd_str=""
+    cmd_str="$(tr '\0' ' ' < "$cmd_f" 2>/dev/null || true)"
+    if [[ -n "$cmd_str" ]]; then
+      if [[ ! "$cmd_str" =~ (^|[[:space:]/])(clamscan|clamdscan|setpriv|freshclam|fangfrisch)([[:space:].]|$) ]]; then
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
+
+cg_job_signal_engine() {
+  local sig="${1:-TERM}"
+  local pid="${2:-0}"
+  local expected_st="${3:-0}"
+
+  case "$sig" in
+    STOP|CONT|TERM) ;;
+    *) return 1 ;;
+  esac
+
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 0 )); then
+    return 1
+  fi
+
+  if ! _cg_job_verify_engine_pid "$pid" "$expected_st"; then
+    cg_log_warn "Señal SIG${sig} bloqueada (anti-PID-reuse): PID ${pid} no corresponde a un motor ClamGuard válido."
+    return 1
+  fi
+
+  if [[ -z "${CG_TEST_PROC_DIR:-}" ]]; then
+    command -v pkill >/dev/null 2>&1 && pkill -"${sig}" -P "$pid" 2>/dev/null || true
+    kill -"${sig}" "$pid" 2>/dev/null || true
+  fi
+  return 0
 }
 
 _cg_job_reset_vars() {
@@ -55,7 +132,9 @@ _cg_job_reset_vars() {
   CG_JOB_CURRENT="0"
   CG_JOB_TOTAL="0"
   CG_JOB_SUPER_PID="0"
+  CG_JOB_SUPER_STARTTIME="0"
   CG_JOB_ENGINE_PID="0"
+  CG_JOB_ENGINE_STARTTIME="0"
   CG_JOB_OWNER_UID="0"
   CG_JOB_SESSION_USER=""
   CG_JOB_PUBLIC_SCOPE=""
@@ -81,7 +160,7 @@ _cg_job_parse_file() {
       val="${val:1:${#val}-2}"
     fi
     case "$key" in
-      CG_JOB_ID|CG_JOB_STATE|CG_JOB_PHASE_LABEL|CG_JOB_SCAN_TYPE|CG_JOB_CURRENT|CG_JOB_TOTAL|CG_JOB_SUPER_PID|CG_JOB_ENGINE_PID|CG_JOB_OWNER_UID|CG_JOB_SESSION_USER|CG_JOB_PUBLIC_SCOPE|CG_JOB_PRIVATE_TARGET|CG_JOB_STARTED_ISO|CG_JOB_STARTED_EPOCH|CG_JOB_UPDATED_EPOCH|CG_JOB_PAUSED_EPOCH|CG_JOB_HOLD_UNTIL_EPOCH|CG_JOB_RESULT)
+      CG_JOB_ID|CG_JOB_STATE|CG_JOB_PHASE_LABEL|CG_JOB_SCAN_TYPE|CG_JOB_CURRENT|CG_JOB_TOTAL|CG_JOB_SUPER_PID|CG_JOB_SUPER_STARTTIME|CG_JOB_ENGINE_PID|CG_JOB_ENGINE_STARTTIME|CG_JOB_OWNER_UID|CG_JOB_SESSION_USER|CG_JOB_PUBLIC_SCOPE|CG_JOB_PRIVATE_TARGET|CG_JOB_STARTED_ISO|CG_JOB_STARTED_EPOCH|CG_JOB_UPDATED_EPOCH|CG_JOB_PAUSED_EPOCH|CG_JOB_HOLD_UNTIL_EPOCH|CG_JOB_RESULT)
         printf -v "$key" '%s' "$val"
         ;;
     esac
@@ -121,7 +200,7 @@ _cg_job_write_state_files() {
   safe_priv="$(_cg_activity_escape_val "${CG_JOB_PRIVATE_TARGET:-}")"
 
   local pub_body
-  pub_body="$(printf 'CG_JOB_SCHEMA="1"\nCG_JOB_ID="%s"\nCG_JOB_STATE="%s"\nCG_JOB_PHASE_LABEL="%s"\nCG_JOB_SCAN_TYPE="%s"\nCG_JOB_CURRENT="%s"\nCG_JOB_TOTAL="%s"\nCG_JOB_SUPER_PID="%s"\nCG_JOB_ENGINE_PID="%s"\nCG_JOB_OWNER_UID="%s"\nCG_JOB_SESSION_USER="%s"\nCG_JOB_PUBLIC_SCOPE="%s"\nCG_JOB_STARTED_ISO="%s"\nCG_JOB_STARTED_EPOCH="%s"\nCG_JOB_UPDATED_EPOCH="%s"\nCG_JOB_PAUSED_EPOCH="%s"\nCG_JOB_HOLD_UNTIL_EPOCH="%s"\nCG_JOB_RESULT="%s"\n' \
+  pub_body="$(printf 'CG_JOB_SCHEMA="1"\nCG_JOB_ID="%s"\nCG_JOB_STATE="%s"\nCG_JOB_PHASE_LABEL="%s"\nCG_JOB_SCAN_TYPE="%s"\nCG_JOB_CURRENT="%s"\nCG_JOB_TOTAL="%s"\nCG_JOB_SUPER_PID="%s"\nCG_JOB_SUPER_STARTTIME="%s"\nCG_JOB_ENGINE_PID="%s"\nCG_JOB_ENGINE_STARTTIME="%s"\nCG_JOB_OWNER_UID="%s"\nCG_JOB_SESSION_USER="%s"\nCG_JOB_PUBLIC_SCOPE="%s"\nCG_JOB_STARTED_ISO="%s"\nCG_JOB_STARTED_EPOCH="%s"\nCG_JOB_UPDATED_EPOCH="%s"\nCG_JOB_PAUSED_EPOCH="%s"\nCG_JOB_HOLD_UNTIL_EPOCH="%s"\nCG_JOB_RESULT="%s"\n' \
     "$job_id" \
     "${CG_JOB_STATE:-scanning}" \
     "$safe_phase" \
@@ -129,7 +208,9 @@ _cg_job_write_state_files() {
     "${CG_JOB_CURRENT:-0}" \
     "${CG_JOB_TOTAL:-0}" \
     "${CG_JOB_SUPER_PID:-$$}" \
+    "${CG_JOB_SUPER_STARTTIME:-0}" \
     "${CG_JOB_ENGINE_PID:-0}" \
+    "${CG_JOB_ENGINE_STARTTIME:-0}" \
     "$owner_uid" \
     "$safe_suser" \
     "$safe_scope" \
@@ -191,7 +272,7 @@ cg_job_prune_stale() {
           rm -f "$f" "${f%.state}.cancel" 2>/dev/null || true
         fi
       else
-        if ! _cg_job_pid_alive "$CG_JOB_SUPER_PID"; then
+        if ! _cg_job_pid_alive "$CG_JOB_SUPER_PID" "$CG_JOB_SUPER_STARTTIME"; then
           rm -f "$f" "${f%.state}.cancel" 2>/dev/null || true
         fi
       fi
@@ -231,7 +312,7 @@ cg_jobs_sync_legacy_activity() {
       _cg_job_reset_vars
       _cg_job_parse_file "$f" || continue
       [[ "$CG_JOB_STATE" == "completed" || "$CG_JOB_STATE" == "idle" ]] && continue
-      _cg_job_pid_alive "$CG_JOB_SUPER_PID" || continue
+      _cg_job_pid_alive "$CG_JOB_SUPER_PID" "$CG_JOB_SUPER_STARTTIME" || continue
       if [[ -z "$best_file" ]] || (( CG_JOB_STARTED_EPOCH < best_epoch )); then
         best_file="$f"
         best_epoch="${CG_JOB_STARTED_EPOCH:-0}"
@@ -294,6 +375,52 @@ cg_job_create() {
   cg_init_paths
   cg_job_prune_stale
 
+  # Cuota máxima de tareas activas/en cola por usuario no-root (ADR-017 / Fase 21)
+  if [[ "$owner_uid" =~ ^[0-9]+$ && "$owner_uid" != "0" ]]; then
+    local max_per_uid="${CG_MAX_JOBS_PER_UID_OVERRIDE:-}"
+    if [[ -z "$max_per_uid" ]]; then
+      cg_load_config
+      max_per_uid="${CG_MAX_JOBS_PER_UID:-4}"
+    fi
+    [[ "$max_per_uid" =~ ^[0-9]+$ && "$max_per_uid" -ge 1 ]] || max_per_uid=4
+
+    local user_active=0
+    local -a q_dirs=() q_seen=()
+    [[ -d "$CG_JOBS_DIR" ]] && q_dirs+=("$CG_JOBS_DIR")
+    local q_ujdir=""
+    q_ujdir="$(_cg_job_resolve_user_jobs_dir "$owner_uid" 2>/dev/null || true)"
+    [[ -n "$q_ujdir" && -d "$q_ujdir" ]] && q_dirs+=("$q_ujdir")
+
+    local qd qf qdup qsid
+    shopt -s nullglob
+    for qd in "${q_dirs[@]}"; do
+      for qf in "${qd}"/J-*.state; do
+        [[ -f "$qf" ]] || continue
+        _cg_job_reset_vars
+        _cg_job_parse_file "$qf" || continue
+        [[ "$CG_JOB_OWNER_UID" == "$owner_uid" ]] || continue
+        qdup="false"
+        for qsid in "${q_seen[@]+"${q_seen[@]}"}"; do
+          [[ "$qsid" == "$CG_JOB_ID" ]] && { qdup="true"; break; }
+        done
+        [[ "$qdup" == "true" ]] && continue
+        q_seen+=("$CG_JOB_ID")
+        case "$CG_JOB_STATE" in
+          preparing|queued|scanning|scan_paused|awaiting_decision)
+            _cg_job_pid_alive "$CG_JOB_SUPER_PID" "$CG_JOB_SUPER_STARTTIME" || continue
+            user_active=$((user_active + 1))
+            ;;
+        esac
+      done
+    done
+    shopt -u nullglob
+
+    if (( user_active >= max_per_uid )); then
+      cg_log_error "Cuota de tareas alcanzada para UID ${owner_uid} (máximo ${max_per_uid} análisis simultáneos/en cola)."
+      return 29
+    fi
+  fi
+
   local job_id
   job_id="$(cg_job_new_id)"
   [[ -n "$public_scope" ]] || public_scope="$(cg_activity_sanitize_scope "$scan_type" "$private_target")"
@@ -312,7 +439,9 @@ cg_job_create() {
   CG_JOB_CURRENT="0"
   CG_JOB_TOTAL="$total"
   CG_JOB_SUPER_PID="$super_pid"
+  CG_JOB_SUPER_STARTTIME="$(_cg_job_proc_starttime "$super_pid")"
   CG_JOB_ENGINE_PID="0"
+  CG_JOB_ENGINE_STARTTIME="0"
   CG_JOB_OWNER_UID="$owner_uid"
   CG_JOB_SESSION_USER="$session_user"
   CG_JOB_PUBLIC_SCOPE="$public_scope"
@@ -380,7 +509,19 @@ cg_job_update() {
         --phase)        shift; req_phase="${1:-}" ;;
         --current)      shift; CG_JOB_CURRENT="${1:-$CG_JOB_CURRENT}" ;;
         --total)        shift; CG_JOB_TOTAL="${1:-$CG_JOB_TOTAL}" ;;
-        --engine-pid)   shift; CG_JOB_ENGINE_PID="${1:-$CG_JOB_ENGINE_PID}" ;;
+        --engine-pid)
+          shift
+          local _new_epid="${1:-$CG_JOB_ENGINE_PID}"
+          if [[ "$_new_epid" != "$CG_JOB_ENGINE_PID" || "${CG_JOB_ENGINE_STARTTIME:-0}" == "0" ]]; then
+            CG_JOB_ENGINE_PID="$_new_epid"
+            if [[ "$CG_JOB_ENGINE_PID" =~ ^[0-9]+$ ]] && (( CG_JOB_ENGINE_PID > 0 )); then
+              CG_JOB_ENGINE_STARTTIME="$(_cg_job_proc_starttime "$CG_JOB_ENGINE_PID")"
+            else
+              CG_JOB_ENGINE_STARTTIME="0"
+            fi
+          fi
+          ;;
+        --engine-starttime) shift; CG_JOB_ENGINE_STARTTIME="${1:-0}" ;;
         --paused-epoch) shift; CG_JOB_PAUSED_EPOCH="${1:-0}" ;;
         --hold-until)   shift; CG_JOB_HOLD_UNTIL_EPOCH="${1:-0}" ;;
         --result)       shift; CG_JOB_RESULT="${1:-}" ;;
@@ -577,11 +718,11 @@ cg_job_acquire_slot() {
 
         case "$CG_JOB_STATE" in
           preparing|scanning|scan_paused|awaiting_decision)
-            _cg_job_pid_alive "$CG_JOB_SUPER_PID" || continue
+            _cg_job_pid_alive "$CG_JOB_SUPER_PID" "$CG_JOB_SUPER_STARTTIME" || continue
             active_before=$((active_before + 1))
             ;;
           queued)
-            _cg_job_pid_alive "$CG_JOB_SUPER_PID" || continue
+            _cg_job_pid_alive "$CG_JOB_SUPER_PID" "$CG_JOB_SUPER_STARTTIME" || continue
             if (( CG_JOB_STARTED_EPOCH < my_epoch )) || { (( CG_JOB_STARTED_EPOCH == my_epoch )) && [[ "$CG_JOB_ID" < "$job_id" ]]; }; then
               active_before=$((active_before + 1))
             fi
@@ -714,8 +855,9 @@ cg_job_pause() {
     fi
     [[ "$CG_JOB_STATE" == "scanning" ]] || continue
     if [[ "$CG_JOB_ENGINE_PID" =~ ^[0-9]+$ ]] && (( CG_JOB_ENGINE_PID > 0 )); then
-      command -v pkill >/dev/null 2>&1 && pkill -STOP -P "$CG_JOB_ENGINE_PID" 2>/dev/null || true
-      kill -STOP "$CG_JOB_ENGINE_PID" 2>/dev/null || true
+      if ! cg_job_signal_engine STOP "$CG_JOB_ENGINE_PID" "$CG_JOB_ENGINE_STARTTIME"; then
+        continue
+      fi
     fi
     cg_job_update "$id" --state "scan_paused" --phase "En pausa" --paused-epoch "$(date -u '+%s')"
     acted=$((acted + 1))
@@ -765,11 +907,12 @@ cg_job_resume() {
       continue
     fi
     [[ "$CG_JOB_STATE" == "scan_paused" ]] || continue
-    cg_job_update "$id" --force-state --state "scanning" --phase "Escaneando" --paused-epoch "0"
     if [[ "$CG_JOB_ENGINE_PID" =~ ^[0-9]+$ ]] && (( CG_JOB_ENGINE_PID > 0 )); then
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$CG_JOB_ENGINE_PID" 2>/dev/null || true
-      kill -CONT "$CG_JOB_ENGINE_PID" 2>/dev/null || true
+      if ! cg_job_signal_engine CONT "$CG_JOB_ENGINE_PID" "$CG_JOB_ENGINE_STARTTIME"; then
+        continue
+      fi
     fi
+    cg_job_update "$id" --force-state --state "scanning" --phase "Escaneando" --paused-epoch "0"
     acted=$((acted + 1))
     cg_log_ok "Análisis ${id} reanudado (SIGCONT)."
   done < <(_cg_job_collect_target_ids "$target" "$caller_uid")
@@ -826,12 +969,10 @@ cg_job_cancel() {
       mkdir -p "$ujdir" 2>/dev/null || true
       printf '%s\n' "$(date -u '+%s')" > "${ujdir}/${id}.cancel"
     fi
-    # Enviar SIGTERM + SIGCONT obligatoriamente por si el motor estaba en SIGSTOP
+    # Enviar SIGTERM + SIGCONT obligatoriamente validando starttime/cmdline (anti-PID-reuse)
     if [[ "$CG_JOB_ENGINE_PID" =~ ^[0-9]+$ ]] && (( CG_JOB_ENGINE_PID > 0 )); then
-      command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$CG_JOB_ENGINE_PID" 2>/dev/null || true
-      kill -TERM "$CG_JOB_ENGINE_PID" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$CG_JOB_ENGINE_PID" 2>/dev/null || true
-      kill -CONT "$CG_JOB_ENGINE_PID" 2>/dev/null || true
+      cg_job_signal_engine TERM "$CG_JOB_ENGINE_PID" "$CG_JOB_ENGINE_STARTTIME" || true
+      cg_job_signal_engine CONT "$CG_JOB_ENGINE_PID" "$CG_JOB_ENGINE_STARTTIME" || true
     fi
     acted=$((acted + 1))
     cg_log_warn "Cancelación solicitada para análisis ${id}."

@@ -92,6 +92,70 @@ cg_about_show() {
   printf '  %s\n' "$notice"
 }
 
+# ------------------------------------------------------------------------------
+# Verificación criptográfica SSH nativa (allowed_signers) — ADR-017 / Fase 21
+# ------------------------------------------------------------------------------
+cg_resolve_allowed_signers_file() {
+  cg_init_paths
+  local repo_root cand
+  repo_root="$(cg_repo_root)"
+  for cand in \
+    "${CG_ALLOWED_SIGNERS_FILE:-}" \
+    "${CG_ALLOWED_SIGNERS_ETC}" \
+    "${CG_ALLOWED_SIGNERS_SHARE}" \
+    "${repo_root}/etc/allowed_signers"; do
+    [[ -n "$cand" && -f "$cand" && ! -L "$cand" && -r "$cand" ]] || continue
+    if grep -Eqv '^[[:space:]]*(#|$)' "$cand" 2>/dev/null; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cg_update_verify_commit_ssh() {
+  local repo_dir="${1:-}"
+  [[ -n "$repo_dir" && -d "${repo_dir}/.git" ]] || return 65
+
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    cg_log_error "Verificación SSH rechazada: 'ssh-keygen' (OpenSSH) no está disponible en PATH."
+    return 65
+  fi
+
+  local signers_file=""
+  if ! signers_file="$(cg_resolve_allowed_signers_file)"; then
+    cg_log_error "Verificación SSH rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC}). Enrola una clave pública SSH o confirma explícitamente con 'clamguard update --allow-unsigned'."
+    return 65
+  fi
+
+  if [[ -L "$signers_file" || ! -f "$signers_file" ]]; then
+    cg_log_error "Verificación SSH rechazada: archivo allowed_signers inválido ('${signers_file}')."
+    return 65
+  fi
+
+  # En host real como root, exigir propiedad root y sin escritura grupal/otros sobre allowed_signers
+  if [[ -z "${CG_ROOT_PREFIX:-}" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+    local s_uid s_mode
+    s_uid="$(stat -c '%u' -- "$signers_file" 2>/dev/null || echo 1)"
+    s_mode="$(stat -c '%a' -- "$signers_file" 2>/dev/null || echo 777)"
+    if [[ "$s_uid" != "0" ]] || (( (8#${s_mode} & 8#0022) != 0 )); then
+      cg_log_error "Verificación SSH rechazada: permisos o propietario inseguros en '${signers_file}' (uid=${s_uid}, mode=${s_mode})."
+      return 65
+    fi
+  fi
+
+  if ! git -C "$repo_dir" \
+      -c gpg.format=ssh \
+      -c "gpg.ssh.allowedSignersFile=${signers_file}" \
+      verify-commit HEAD >/dev/null 2>&1; then
+    cg_log_error "Verificación criptográfica SSH fallida para el commit remoto HEAD contra '${signers_file}'. Actualización bloqueada (usa '--allow-unsigned' solo bajo responsabilidad de administrador)."
+    return 65
+  fi
+
+  cg_log_ok "Firma criptográfica SSH del commit remoto verificada contra '${signers_file}'."
+  return 0
+}
+
 cg_update_check() {
   local json_mode="false"
   while [[ $# -gt 0 ]]; do
@@ -135,11 +199,15 @@ cg_update_check() {
     status_lbl="up_to_date"
   fi
 
+  local ssh_signers_ok="false"
+  cg_resolve_allowed_signers_file >/dev/null 2>&1 && ssh_signers_ok="true"
+
   if [[ "$json_mode" == "true" ]]; then
     printf '{\n'
     printf '  "ok": true,\n'
     printf '  "status": "%s",\n' "$status_lbl"
     printf '  "update_available": %s,\n' "$update_avail"
+    printf '  "ssh_signers_configured": %s,\n' "$ssh_signers_ok"
     printf '  "version": "%s",\n' "$(cg_json_escape "$CG_BUILD_VERSION")"
     printf '  "local_commit": "%s",\n' "$(cg_json_escape "$CG_BUILD_COMMIT")"
     printf '  "remote_commit": "%s",\n' "$(cg_json_escape "$remote_commit")"
@@ -159,12 +227,28 @@ cg_update_check() {
 }
 
 cg_update_apply() {
+  local allow_unsigned="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --allow-unsigned) allow_unsigned="true" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'cg_update_apply': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
   if ! cg_is_root; then
     local helper=""
     if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
        && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
        && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
-      cg_exec_elevated admin "$helper" self-update
+      if [[ "$allow_unsigned" == "true" ]]; then
+        cg_exec_elevated admin "$helper" self-update --allow-unsigned
+      else
+        cg_exec_elevated admin "$helper" self-update
+      fi
       return $?
     fi
     cg_require_root "update" || return 1
@@ -203,6 +287,19 @@ cg_update_apply() {
     [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
     cg_log_error "Error al clonar el repositorio remoto (${CG_REPO_GIT_URL})."
     return 1
+  fi
+
+  # Verificación criptográfica SSH fail-closed antes de validar/instalar (ADR-017 / Fase 21)
+  if [[ "$allow_unsigned" != "true" ]]; then
+    local sig_rc=0
+    cg_update_verify_commit_ssh "${stage_dir}/repo" || sig_rc=$?
+    if (( sig_rc != 0 )); then
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+      return "$sig_rc"
+    fi
+  else
+    cg_log_warn "Actualización aplicada con --allow-unsigned por confirmación explícita del administrador."
   fi
 
   # Validación de integridad y sintaxis antes de tocar la instalación activa

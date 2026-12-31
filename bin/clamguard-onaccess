@@ -78,14 +78,40 @@ _cg_onaccess_handle_line() {
     return 0
   fi
 
-  local qid=""
+  local qid="" pub_scope inf_sha inf_uid
   if [[ -f "$infected_path" && ! -L "$infected_path" ]]; then
-    if qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "realtime")"; then
+    pub_scope="$(cg_activity_sanitize_scope "path" "$infected_path")"
+    inf_sha="$(sha256sum -- "$infected_path" 2>/dev/null | awk '{print $1}' || echo unknown)"
+    inf_uid="$(stat -c '%u' -- "$infected_path" 2>/dev/null || echo 0)"
+
+    # Política DB-Safe (ADR-017 / Fase 21): nunca mover bases de datos activas en /home
+    if cg_is_protected_home_database "$infected_path"; then
+      printf '%s [REALTIME-DB-SAFE-ALERT] THREAT=%s PATH=%s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+      cg_activity_record_history "realtime" "$pub_scope" "1" "1" "db_safe_alert" "$inf_uid"
+      cg_threats_record "realtime" "$inf_uid" "$pub_scope" "$threat" "$inf_sha" "db_safe_alert" ""
+      if declare -F cg_plugins_emit >/dev/null 2>&1; then
+        cg_plugins_emit "on_threat_detected" \
+          "SCAN_TYPE=realtime" \
+          "TARGET_PATH=${infected_path}" \
+          "THREAT_NAME=${threat}" \
+          "QUARANTINE_ID=" \
+          "ACTION_TAKEN=db_safe_alert" \
+          "EXIT_CODE=1"
+      fi
+      cg_notify_send "critical" "threat" \
+        "Workstation-ClamGuard (Tiempo Real — DB-Safe)" \
+        "Amenaza '${threat}' detectada en base de datos local (${pub_scope}). Archivo preservado sin mover para evitar corrupción."
+      return 0
+    fi
+
+    local iso_rc=0
+    qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "realtime")" || iso_rc=$?
+    if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
       printf '%s [REALTIME-QUARANTINED] QID=%s THREAT=%s PATH=%s\n' \
         "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$ONACCESS_LOG"
-      local pub_scope
-      pub_scope="$(cg_activity_sanitize_scope "path" "$infected_path")"
-      cg_activity_record_history "realtime" "$pub_scope" "1" "1" "threats_isolated" "0"
+      cg_activity_record_history "realtime" "$pub_scope" "1" "1" "threats_isolated" "$inf_uid"
+      cg_threats_record "realtime" "$inf_uid" "$pub_scope" "$threat" "$inf_sha" "quarantined" "$qid"
       if declare -F cg_plugins_emit >/dev/null 2>&1; then
         cg_plugins_emit "on_threat_detected" \
           "SCAN_TYPE=realtime" \
@@ -97,6 +123,14 @@ _cg_onaccess_handle_line() {
       cg_notify_send "critical" "threat" \
         "Workstation-ClamGuard (Tiempo Real): Amenaza bloqueada" \
         "Bloqueado y aislado en bóveda: ${threat} (QID=${qid})"
+    elif (( iso_rc == 28 )); then
+      printf '%s [REALTIME-NO-SPACE-ALERT] THREAT=%s PATH=%s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"
+      cg_activity_record_history "realtime" "$pub_scope" "1" "1" "alert_no_space" "$inf_uid"
+      cg_threats_record "realtime" "$inf_uid" "$pub_scope" "$threat" "$inf_sha" "alert_no_space" ""
+      cg_notify_send "critical" "threat" \
+        "Workstation-ClamGuard (Tiempo Real — Sin Espacio)" \
+        "Amenaza '${threat}' detectada en ${pub_scope}, pero /var/quarantine no tiene espacio/inodos suficientes. Archivo preservado en Solo-Alerta."
     else
       printf '%s [REALTIME-ISOLATE-ERROR] THREAT=%s PATH=%s\n' \
         "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$ONACCESS_LOG"

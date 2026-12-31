@@ -179,7 +179,7 @@ _cg_scanner_build_filelist() {
   done
   (( ${#norm_targets[@]} > 0 )) || return 0
 
-  # Poda real de raíz (-prune) obligatoria: bóvedas cifradas eCryptfs + directorios internos
+  # Poda real de raíz (-prune) obligatoria: bóvedas cifradas eCryptfs + directorios internos + montajes de red
   local -a prune_pats=(
     "${prefix}/home/.ecryptfs"
     "*/.ecryptfs"
@@ -188,6 +188,12 @@ _cg_scanner_build_filelist() {
     "${CG_STATE_DIR}"
     "${CG_RUN_DIR}"
   )
+  if [[ "${CG_SCAN_INCLUDE_NETWORK:-false}" != "true" ]]; then
+    local _net_mp
+    while IFS= read -r _net_mp; do
+      [[ -n "$_net_mp" ]] && prune_pats+=("$_net_mp")
+    done < <(cg_list_network_mountpoints)
+  fi
   local -a filter_args=()
   local pat dpat
   for pat in "${CG_SCAN_RESOLVED_EXCLUDES[@]+"${CG_SCAN_RESOLVED_EXCLUDES[@]}"}"; do
@@ -304,7 +310,9 @@ _cg_scanner_wait_engine() {
   local scan_type="${6:-}"
 
   CG_WAIT_ABORT_REASON=""
-  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$total" --engine-pid "$clam_pid"
+  local clam_starttime
+  clam_starttime="$(_cg_job_proc_starttime "$clam_pid")"
+  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
 
   local max_pause="${CG_JOB_MAX_PAUSE_SEC_OVERRIDE:-${CG_JOB_MAX_PAUSE_SEC:-3600}}"
   [[ "$max_pause" =~ ^[0-9]+$ && "$max_pause" -gt 0 ]] || max_pause=3600
@@ -312,19 +320,15 @@ _cg_scanner_wait_engine() {
   while kill -0 "$clam_pid" 2>/dev/null; do
     if cg_job_is_cancelled "$job_id"; then
       CG_WAIT_ABORT_REASON="cancelled"
-      command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-      kill -TERM "$clam_pid" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-      kill -CONT "$clam_pid" 2>/dev/null || true
+      cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+      cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
       break
     fi
 
     if [[ "$scan_type" == "incremental" || "$scan_type" == "full" ]] && cg_pause_is_active "scheduled"; then
       CG_WAIT_ABORT_REASON="paused"
-      command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-      kill -TERM "$clam_pid" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-      kill -CONT "$clam_pid" 2>/dev/null || true
+      cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+      cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
       break
     fi
 
@@ -334,10 +338,8 @@ _cg_scanner_wait_engine() {
       p_ep="${CG_JOB_PAUSED_EPOCH:-0}"
       if [[ "$p_ep" =~ ^[0-9]+$ ]] && (( p_ep > 0 && (now_ep - p_ep) >= max_pause )); then
         CG_WAIT_ABORT_REASON="auto_cancelled_pause_timeout"
-        command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-        kill -TERM "$clam_pid" 2>/dev/null || true
-        command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-        kill -CONT "$clam_pid" 2>/dev/null || true
+        cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+        cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
         cg_notify_send "normal" "info" "Workstation-ClamGuard: Análisis auto-cancelado" \
           "El análisis en pausa (${job_id}) fue cancelado automáticamente tras superar el límite de pausa para liberar RAM."
         break
@@ -375,6 +377,8 @@ _cg_scanner_run_filelist() {
   CG_LAST_SCAN_FILES_COUNT=0
   CG_LAST_SCAN_THREATS_COUNT=0
   CG_LAST_SCAN_OS_ALERT_COUNT=0
+  CG_LAST_SCAN_DB_SAFE_COUNT=0
+  CG_LAST_SCAN_NO_SPACE_COUNT=0
   CG_LAST_SCAN_RC=0
 
   mkdir -p "$(dirname "$log_file")"
@@ -399,7 +403,7 @@ _cg_scanner_run_filelist() {
   public_scope="$(cg_activity_sanitize_scope "$scan_type" "$raw_target")"
 
   if [[ -z "$job_id" ]]; then
-    cg_job_create "preparing" "$scan_type" "$CG_LAST_SCAN_FILES_COUNT" "$owner_uid" "$public_scope" "$raw_target" "$$" "Preparando…"
+    cg_job_create "preparing" "$scan_type" "$CG_LAST_SCAN_FILES_COUNT" "$owner_uid" "$public_scope" "$raw_target" "$$" "Preparando…" || { CG_LAST_SCAN_RC=$?; return "$CG_LAST_SCAN_RC"; }
     job_id="$CG_CURRENT_JOB_ID"
     local -a slot_args=(--owner-uid "$owner_uid")
     [[ "$light_parallel" == "true" ]] && slot_args+=(--light-parallel)
@@ -499,28 +503,65 @@ _cg_scanner_run_filelist() {
 
       CG_LAST_SCAN_THREATS_COUNT=$(( CG_LAST_SCAN_THREATS_COUNT + 1 ))
 
+      local inf_sha inf_uid inf_scope iso_rc action_taken="alert_only"
+      inf_sha="$(sha256sum -- "$infected_path" 2>/dev/null | awk '{print $1}' || echo unknown)"
+      inf_uid="$(stat -c '%u' -- "$infected_path" 2>/dev/null || echo "$owner_uid")"
+      inf_scope="$(cg_activity_sanitize_scope "$scan_type" "$infected_path")"
+
       qid=""
-      if [[ "$action_mode" == "quarantine" ]]; then
-        if qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")"; then
+      if [[ "$action_mode" == "quarantine" || "$action_mode" == "os-safe" || "$action_mode" == "quarantine-ops" ]] && cg_is_protected_home_database "$infected_path"; then
+        CG_LAST_SCAN_DB_SAFE_COUNT=$(( CG_LAST_SCAN_DB_SAFE_COUNT + 1 ))
+        action_taken="db_safe_alert"
+        printf '%s [DB-SAFE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+          "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
+        cg_log_warn "Base de datos activa en /home preservada sin mover (DB-Safe Solo-Alerta): ${threat} | ${infected_path}"
+        cg_notify_send "critical" "threat" "Workstation-ClamGuard: ¡Alerta DB-Safe en Base de Datos!" \
+          "Amenaza '${threat}' detectada en base de datos local (${inf_scope}). Archivo preservado sin mover para evitar corrupción."
+      elif [[ "$action_mode" == "quarantine" ]]; then
+        iso_rc=0
+        qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")" || iso_rc=$?
+        if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
           CG_LAST_QID="$qid"
+          action_taken="quarantined"
           printf '%s [QUARANTINED] QID=%s THREAT=%s PATH=%s\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
           cg_log_warn "Amenaza aislada: QID=${qid} | ${threat} | ${infected_path}"
+        elif (( iso_rc == 28 )); then
+          CG_LAST_SCAN_NO_SPACE_COUNT=$(( CG_LAST_SCAN_NO_SPACE_COUNT + 1 ))
+          action_taken="alert_no_space"
+          printf '%s [NO-SPACE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
+          cg_log_warn "Sin espacio/inodos en cuarentena; amenaza preservada en Solo-Alerta: ${threat} | ${infected_path}"
+          cg_notify_send "critical" "threat" "Workstation-ClamGuard: Cuarentena sin espacio" \
+            "Amenaza '${threat}' detectada en ${inf_scope}, pero /var/quarantine no tiene capacidad suficiente. Archivo preservado en Solo-Alerta."
         else
+          action_taken="alert_only"
           cg_log_error "No se pudo aislar '${infected_path}' (${threat})."
         fi
       elif [[ "$action_mode" == "os-safe" ]]; then
         if _cg_scanner_is_os_safe_quarantine_path "$infected_path"; then
-          if qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")"; then
+          iso_rc=0
+          qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")" || iso_rc=$?
+          if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
             CG_LAST_QID="$qid"
+            action_taken="quarantined"
             printf '%s [QUARANTINED-OS-SAFE] QID=%s THREAT=%s PATH=%s\n' \
               "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
             cg_log_warn "Amenaza aislada (OS-Safe): QID=${qid} | ${threat} | ${infected_path}"
+          elif (( iso_rc == 28 )); then
+            CG_LAST_SCAN_NO_SPACE_COUNT=$(( CG_LAST_SCAN_NO_SPACE_COUNT + 1 ))
+            action_taken="alert_no_space"
+            printf '%s [NO-SPACE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+              "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
+            cg_notify_send "critical" "threat" "Workstation-ClamGuard: Cuarentena sin espacio" \
+              "Amenaza '${threat}' detectada en ${inf_scope}, pero /var/quarantine no tiene capacidad suficiente."
           else
+            action_taken="alert_only"
             cg_log_error "No se pudo aislar '${infected_path}' (${threat})."
           fi
         else
           CG_LAST_SCAN_OS_ALERT_COUNT=$(( CG_LAST_SCAN_OS_ALERT_COUNT + 1 ))
+          action_taken="os_safe_alert"
           printf '%s [OS-SAFE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
           cg_log_warn "Amenaza en ruta crítica del SO (OS-Safe Solo-Alerta, archivo preservado): ${threat} | ${infected_path}"
@@ -530,26 +571,39 @@ _cg_scanner_run_filelist() {
           local b64_p b64_t
           b64_p="$(cg_b64url_encode "$infected_path")"
           b64_t="$(cg_b64url_encode "$threat")"
-          if qid="$(pkexec "$ops_helper" quarantine-isolate-verified "$b64_p" "$b64_t" 2>/dev/null | tail -n1)"; then
+          iso_rc=0
+          qid="$(pkexec "$ops_helper" quarantine-isolate-verified "$b64_p" "$b64_t" 2>/dev/null | tail -n1)" || iso_rc=$?
+          if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
             CG_LAST_QID="$qid"
+            action_taken="quarantined"
             printf '%s [QUARANTINED-OPS] QID=%s THREAT=%s PATH=%s\n' \
               "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
             cg_log_warn "Amenaza aislada (Nivel 1): QID=${qid} | ${threat} | ${infected_path}"
+          elif (( iso_rc == 28 )); then
+            CG_LAST_SCAN_NO_SPACE_COUNT=$(( CG_LAST_SCAN_NO_SPACE_COUNT + 1 ))
+            action_taken="alert_no_space"
+            printf '%s [NO-SPACE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+              "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
           else
+            action_taken="alert_only"
             printf '%s [ALERT-ONLY] THREAT=%s PATH=%s\n' \
               "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
             cg_log_warn "Amenaza detectada (solo-alerta): ${threat} | ${infected_path}"
           fi
         else
+          action_taken="alert_only"
           printf '%s [ALERT-ONLY] THREAT=%s PATH=%s\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
           cg_log_warn "Amenaza detectada (solo-alerta): ${threat} | ${infected_path}"
         fi
       else
+        action_taken="alert_only"
         printf '%s [ALERT-ONLY] THREAT=%s PATH=%s\n' \
           "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
         cg_log_warn "Amenaza detectada (solo-alerta): ${threat} | ${infected_path}"
       fi
+
+      cg_threats_record "$scan_type" "$inf_uid" "$inf_scope" "$threat" "$inf_sha" "$action_taken" "${qid:-}"
 
       if declare -F cg_plugins_emit >/dev/null 2>&1; then
         cg_plugins_emit "on_threat_detected" \
@@ -557,6 +611,7 @@ _cg_scanner_run_filelist() {
           "TARGET_PATH=${infected_path}" \
           "THREAT_NAME=${threat}" \
           "QUARANTINE_ID=${qid:-}" \
+          "ACTION_TAKEN=${action_taken}" \
           "EXIT_CODE=1"
       fi
     done < "$out_tmp"
@@ -568,7 +623,11 @@ _cg_scanner_run_filelist() {
 
   local res_lbl="clean"
   if (( clam_rc == 1 )); then
-    if [[ "$action_mode" == "os-safe" && "$CG_LAST_SCAN_OS_ALERT_COUNT" -gt 0 ]]; then
+    if (( CG_LAST_SCAN_NO_SPACE_COUNT > 0 )); then
+      res_lbl="alert_no_space"
+    elif (( CG_LAST_SCAN_DB_SAFE_COUNT > 0 )); then
+      res_lbl="db_safe_alert"
+    elif [[ "$action_mode" == "os-safe" && "$CG_LAST_SCAN_OS_ALERT_COUNT" -gt 0 ]]; then
       res_lbl="os_safe_alert"
     elif [[ "$action_mode" == "quarantine" || "$action_mode" == "quarantine-ops" || "$action_mode" == "os-safe" ]]; then
       res_lbl="threats_isolated"
@@ -817,6 +876,7 @@ cg_scan_path() {
   local origin_type="manual"
   local no_excludes="false"
   local light_parallel="false"
+  local include_network="false"
   local caller_uid=""
 
   while [[ $# -gt 0 ]]; do
@@ -829,6 +889,9 @@ cg_scan_path() {
         ;;
       --light-parallel)
         light_parallel="true"
+        ;;
+      --include-network)
+        include_network="true"
         ;;
       --caller-uid)
         shift
@@ -873,6 +936,7 @@ cg_scan_path() {
       [[ "$no_excludes" == "true" ]] && ops_args+=(--no-excludes)
       [[ "$light_parallel" == "true" ]] && ops_args+=(--light-parallel)
       [[ "$action_mode" == "alert-only" ]] && ops_args+=(--alert-only)
+      [[ "$include_network" == "true" ]] && ops_args+=(--include-network)
       for t in "${targets[@]}"; do
         ops_args+=("$(cg_b64url_encode "$t")")
       done
@@ -904,7 +968,7 @@ cg_scan_path() {
   local pub_scope
   pub_scope="$(cg_activity_sanitize_scope "path" "$primary_target")"
 
-  cg_job_create "preparing" "path" "0" "$owner_uid" "$pub_scope" "$scope_label" "$$" "Enumerando archivos…"
+  cg_job_create "preparing" "path" "0" "$owner_uid" "$pub_scope" "$scope_label" "$$" "Enumerando archivos…" || return $?
   local job_id="$CG_CURRENT_JOB_ID"
   local -a slot_args=(--owner-uid "$owner_uid")
   [[ "$light_parallel" == "true" ]] && slot_args+=(--light-parallel)
@@ -959,7 +1023,7 @@ cg_scan_path() {
         [[ -n "$eg" ]] && CG_SCAN_RESOLVED_EXCLUDES+=("$eg")
       done
     fi
-    _cg_scanner_build_filelist "$dir_list" ""
+    CG_SCAN_INCLUDE_NETWORK="$include_network" _cg_scanner_build_filelist "$dir_list" ""
     cat "$dir_list" >> "$filelist"
     rm -f "$dir_list"
   fi
@@ -1033,7 +1097,7 @@ cg_scan_system() {
   prefix="${prefix%/}"
   local sys_root="${prefix:-}/"
 
-  cg_job_create "preparing" "system" "0" "$owner_uid" "/" "/" "$$" "Enumerando sistema (/)…"
+  cg_job_create "preparing" "system" "0" "$owner_uid" "/" "/" "$$" "Enumerando sistema (/)…" || return $?
   local job_id="$CG_CURRENT_JOB_ID"
   local -a slot_args=(--owner-uid "$owner_uid")
   [[ "$light_parallel" == "true" ]] && slot_args+=(--light-parallel)
@@ -1063,6 +1127,10 @@ cg_scan_system() {
     "${CG_STATE_DIR}"
     "${CG_RUN_DIR}"
   )
+  local _sys_net_mp
+  while IFS= read -r _sys_net_mp; do
+    [[ -n "$_sys_net_mp" ]] && prune_paths+=("$_sys_net_mp")
+  done < <(cg_list_network_mountpoints)
 
   local -a excl_args=()
   if [[ "$no_excludes" != "true" ]]; then
@@ -1235,18 +1303,92 @@ cg_signatures_fangfrisch_sync() {
     fangfrisch --conf "$CG_FANGFRISCH_CONF" initdb >/dev/null 2>&1 || true
   fi
 
+  cg_ensure_safe_run_dir || return $?
+  local ff_bak=""
+  if ! ff_bak="$(mktemp -d "${CG_RUN_PRIV_TMP_DIR}/ffbak.XXXXXX" 2>/dev/null)"; then
+    cg_log_error "Fallo temprano: no se pudo crear directorio temporal para canary check en '${CG_RUN_PRIV_TMP_DIR}'."
+    return 28
+  fi
+  mkdir -p "${ff_bak}/prev"
+  chmod 0750 "$ff_bak" "${ff_bak}/prev" 2>/dev/null || true
+
+  # Respaldar bases no oficiales previas antes de refrescar Fangfrisch (ADR-017 / Fase 21)
+  local _ff_f _ff_base
+  shopt -s nullglob
+  for _ff_f in \
+    "${CG_VAR_CLAMAV_DIR}"/*.ndb "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+    "${CG_VAR_CLAMAV_DIR}"/*.hdb "${CG_VAR_CLAMAV_DIR}"/*.msb \
+    "${CG_VAR_CLAMAV_DIR}"/*.cdb "${CG_VAR_CLAMAV_DIR}"/*.hsb \
+    "${CG_VAR_CLAMAV_DIR}"/*.ign2 "${CG_VAR_CLAMAV_DIR}"/*.fp; do
+    [[ -f "$_ff_f" ]] || continue
+    _ff_base="$(basename -- "$_ff_f")"
+    [[ "$_ff_base" == "clamguard-local.fp" ]] && continue
+    cp -p -- "$_ff_f" "${ff_bak}/prev/${_ff_base}" 2>/dev/null || true
+  done
+  shopt -u nullglob
+
   cg_log_step "Sincronizando feeds adicionales con fangfrisch (cuenta clamav)..."
   cg_job_create "updating" "fangfrisch" "0" "0" "fangfrisch" "" "$$" "Sincronizando feeds Fangfrisch…"
   local job_id="$CG_CURRENT_JOB_ID"
   local f_rc=0
   cg_run_as_clamav_updater fangfrisch --conf "$CG_FANGFRISCH_CONF" refresh || f_rc=$?
   if (( f_rc == 0 )); then
+    # Canary check post-fangfrisch antes de recargar clamd (evita bases corruptas o falsos positivos globales)
+    local has_db="false"
+    shopt -s nullglob
+    for _ff_f in \
+      "${CG_VAR_CLAMAV_DIR}"/*.cvd "${CG_VAR_CLAMAV_DIR}"/*.cld \
+      "${CG_VAR_CLAMAV_DIR}"/*.ndb "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+      "${CG_VAR_CLAMAV_DIR}"/*.hdb "${CG_VAR_CLAMAV_DIR}"/*.msb \
+      "${CG_VAR_CLAMAV_DIR}"/*.cdb "${CG_VAR_CLAMAV_DIR}"/*.hsb; do
+      [[ -f "$_ff_f" ]] && { has_db="true"; break; }
+    done
+    shopt -u nullglob
+
+    if [[ "$has_db" == "true" ]] && command -v clamscan >/dev/null 2>&1; then
+      local canary_file="${ff_bak}/canary.txt"
+      printf 'CLAMGUARD_CANARY_BENIGN_SAMPLE\n' > "$canary_file"
+      chmod 0644 "$canary_file" 2>/dev/null || true
+      local canary_rc=0
+      clamscan --no-summary -d "$CG_VAR_CLAMAV_DIR" "$canary_file" >/dev/null 2>&1 || canary_rc=$?
+      if (( canary_rc != 0 )); then
+        shopt -s nullglob
+        for _ff_f in \
+          "${CG_VAR_CLAMAV_DIR}"/*.ndb "${CG_VAR_CLAMAV_DIR}"/*.ldb \
+          "${CG_VAR_CLAMAV_DIR}"/*.hdb "${CG_VAR_CLAMAV_DIR}"/*.msb \
+          "${CG_VAR_CLAMAV_DIR}"/*.cdb "${CG_VAR_CLAMAV_DIR}"/*.hsb \
+          "${CG_VAR_CLAMAV_DIR}"/*.ign2 "${CG_VAR_CLAMAV_DIR}"/*.fp; do
+          [[ -f "$_ff_f" ]] || continue
+          _ff_base="$(basename -- "$_ff_f")"
+          [[ "$_ff_base" == "clamguard-local.fp" ]] && continue
+          rm -f -- "$_ff_f" 2>/dev/null || true
+        done
+        for _ff_f in "${ff_bak}/prev"/*; do
+          [[ -f "$_ff_f" ]] || continue
+          _ff_base="$(basename -- "$_ff_f")"
+          cp -p -- "$_ff_f" "${CG_VAR_CLAMAV_DIR}/${_ff_base}" 2>/dev/null || true
+          if [[ "${EUID:-$(id -u)}" -eq 0 && -z "${CG_ROOT_PREFIX:-}" ]] && id -u clamav >/dev/null 2>&1; then
+            chown clamav:clamav -- "${CG_VAR_CLAMAV_DIR}/${_ff_base}" 2>/dev/null || true
+          fi
+        done
+        shopt -u nullglob
+        rm -rf -- "$ff_bak"
+        cg_job_finish "$job_id" "0" "0" "canary_rollback"
+        cg_notify_send "critical" "error" "Workstation-ClamGuard: Feed Fangfrisch revertido" \
+          "Se detectó una base de firmas corrupta o anómala tras sincronizar Fangfrisch (rc=${canary_rc}); se restauraron las firmas previas."
+        cg_log_error "Canary check post-fangfrisch falló (rc=${canary_rc}); rollback aplicado para proteger clamd."
+        return 2
+      fi
+    fi
+
     if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]] && command -v clamdscan >/dev/null 2>&1; then
       clamdscan --reload >/dev/null 2>&1 || true
     fi
+    rm -rf -- "$ff_bak"
     cg_job_finish "$job_id" "0" "0" "updated"
-    cg_log_ok "Sincronización fangfrisch completada."
+    cg_log_ok "Sincronización fangfrisch completada y validada (canary OK)."
   else
+    rm -rf -- "$ff_bak"
     cg_job_finish "$job_id" "0" "0" "error"
   fi
   return "$f_rc"

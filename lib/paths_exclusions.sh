@@ -99,6 +99,10 @@ cg_paths_validate_watch_dir() {
       return 1
     fi
   fi
+  if cg_is_network_mount_path "$phys" || cg_is_network_mount_path "$logical"; then
+    cg_log_error "Guardrail Zero-Trust: montajes de red no soportados para vigilancia On-Access ('${logical}')."
+    return 1
+  fi
   return 0
 }
 

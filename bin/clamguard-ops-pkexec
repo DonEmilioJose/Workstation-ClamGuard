@@ -316,7 +316,7 @@ case "$ACTION" in
     declare -a _sp_targets=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --no-excludes|--light-parallel|--alert-only)
+        --no-excludes|--light-parallel|--alert-only|--include-network)
           _sp_flags+=("$1")
           ;;
         *)

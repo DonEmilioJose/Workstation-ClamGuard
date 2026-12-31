@@ -238,7 +238,8 @@ FAKE_TRAY_PID=$!
 printf '%s\n' "$FAKE_TRAY_PID" > "${CG_ROOT_PREFIX}/run/user/1000/clamguard-tray-1000.lock"
 printf '1\n' > "${CG_ROOT_PREFIX}/run/user/1000/clamguard-cc-open-1000.flag"
 
-sleep 15 &
+# ADR-017 (Fase 21): simular proceso de motor clamscan válido para la guarda anti-PID-reuse
+bash -c 'exec -a clamscan sleep 15' &
 FAKE_JOB_PID=$!
 cat > "${CG_ROOT_PREFIX}/var/tmp/clamguard/jobs/J-20261226220000-abcdef.state" <<EOF
 CG_JOB_SCHEMA="1"

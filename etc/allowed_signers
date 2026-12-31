@@ -1,0 +1,14 @@
+# ==============================================================================
+# Workstation-ClamGuard — Claves Públicas SSH Autorizadas (allowed_signers)
+# ADR-017 / Fase 21: Verificación criptográfica nativa con OpenSSH (git verify-commit)
+# Ruta de producción: /etc/clamguard/allowed_signers (override de /usr/local/share/clamguard/allowed_signers)
+# ==============================================================================
+# Formato estándar OpenSSH allowed_signers:
+#   <email_o_principal> namespaces="git" ssh-ed25519 <CLAVE_PUBLICA_BASE64>
+#
+# Ejemplo:
+#   maintainer@example.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+#
+# Mientras no exista al menos una clave pública activa en este archivo,
+# 'clamguard update' operará en modo fail-closed (rc=65) y requerirá confirmación
+# explícita del administrador mediante 'clamguard update --allow-unsigned'.

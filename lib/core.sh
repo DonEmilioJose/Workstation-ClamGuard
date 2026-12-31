@@ -64,6 +64,8 @@ cg_init_paths() {
   CG_CLAMAV_FP_FILE="${CG_VAR_CLAMAV_DIR}/clamguard-local.fp"
   CG_HISTORY_FILE="${CG_STATE_DIR}/history.tsv"
   CG_MILESTONES_FILE="${CG_STATE_DIR}/milestones.tsv"
+  CG_THREATS_LEDGER_FILE="${CG_STATE_DIR}/threats.tsv"
+  CG_ALLOWED_SIGNERS_ETC="${CG_ETC_DIR}/allowed_signers"
 
   CG_CLAMAV_ETC_DIR="${prefix}/etc/clamav"
   CG_CLAMD_CONF="${CG_CLAMAV_ETC_DIR}/clamd.conf"
@@ -84,6 +86,7 @@ cg_init_paths() {
   CG_INSTALL_LIB_DIR="${prefix}/usr/local/lib/clamguard"
   CG_INSTALL_LIBEXEC_DIR="${prefix}/usr/local/libexec/clamguard"
   CG_INSTALL_SHARE_DIR="${prefix}/usr/local/share/clamguard"
+  CG_ALLOWED_SIGNERS_SHARE="${CG_INSTALL_SHARE_DIR}/allowed_signers"
   CG_BUILD_INFO_FILE="${CG_INSTALL_SHARE_DIR}/BUILD_INFO"
   CG_LICENSE_FILE="${CG_INSTALL_SHARE_DIR}/LICENSE"
   CG_NEMO_ACTIONS_DIR="${prefix}/usr/share/nemo/actions"
@@ -401,6 +404,17 @@ _cg_handle_elevated_failure() {
     fi
   fi
 
+  if [[ "$rc" -eq 29 || "$rc" -eq 65 ]]; then
+    if [[ -n "$clean_err" ]]; then
+      if [[ "$clean_err" == *"[❌]"* ]]; then
+        printf '%s\n' "$clean_err" >&2
+      else
+        cg_log_error "$clean_err"
+      fi
+    fi
+    return "$rc"
+  fi
+
   if [[ -n "$clean_err" ]]; then
     if [[ "$clean_err" == *"[❌]"* ]]; then
       printf '%s\n' "$clean_err" >&2
@@ -546,6 +560,8 @@ cg_reset_config_defaults() {
   CG_ONACCESS_MAX_FILE_MB="50"
   CG_LIGHT_PARALLEL_SCANS="false"
   CG_JOB_MAX_PAUSE_SEC="3600"
+  CG_MAX_JOBS_PER_UID="4"
+  CG_QUARANTINE_MIN_FREE_MB="64"
   CG_ROLE_EXCLUDE_PATTERNS="*/.cache/thumbnails/*|*/.cache/mesa_shader_cache/*|*/.local/share/Trash/*"
   CG_ROLE_NAME=""
   CG_ROLE_DESCRIPTION=""
@@ -556,7 +572,7 @@ cg_parse_kv_file() {
   [[ -r "$filepath" ]] || return 1
 
   local line key val
-  local allowed_regex='^CG_(ACTIVE_PROFILE|ACTIVE_ROLE|CPU_QUOTA|NICE_LEVEL|IO_SCHED_CLASS|ON_BATTERY_DEFER|USB_MAX_FILE_MB|USB_DIALOG_TIMEOUT_SEC|MAX_FILE_SIZE_MB|FANGFRISCH_FEEDS|ALLOW_USER_EXCLUSIONS|LOG_RETENTION_DAYS|QUARANTINE_RETENTION_DAYS|SIGNATURE_MAX_AGE_HOURS|PLUGIN_TIMEOUT_SEC|SCAN_TARGETS|REALTIME_WATCH_DIRS|REALTIME_PRESET|REALTIME_CUSTOM_DIRS|ONACCESS_MAX_FILE_MB|LIGHT_PARALLEL_SCANS|JOB_MAX_PAUSE_SEC|ROLE_EXCLUDE_PATTERNS|ROLE_NAME|ROLE_DESCRIPTION)$'
+  local allowed_regex='^CG_(ACTIVE_PROFILE|ACTIVE_ROLE|CPU_QUOTA|NICE_LEVEL|IO_SCHED_CLASS|ON_BATTERY_DEFER|USB_MAX_FILE_MB|USB_DIALOG_TIMEOUT_SEC|MAX_FILE_SIZE_MB|FANGFRISCH_FEEDS|ALLOW_USER_EXCLUSIONS|LOG_RETENTION_DAYS|QUARANTINE_RETENTION_DAYS|SIGNATURE_MAX_AGE_HOURS|PLUGIN_TIMEOUT_SEC|SCAN_TARGETS|REALTIME_WATCH_DIRS|REALTIME_PRESET|REALTIME_CUSTOM_DIRS|ONACCESS_MAX_FILE_MB|LIGHT_PARALLEL_SCANS|JOB_MAX_PAUSE_SEC|MAX_JOBS_PER_UID|QUARANTINE_MIN_FREE_MB|ROLE_EXCLUDE_PATTERNS|ROLE_NAME|ROLE_DESCRIPTION)$'
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     # Eliminar retorno de carro CR y espacios iniciales/finales
@@ -789,6 +805,66 @@ cg_path_has_symlink_ancestor() {
       return 0
     fi
   done
+  return 1
+}
+
+# ------------------------------------------------------------------------------
+# Durabilidad fsync nativa y detección de montajes de red (ADR-017 / Fase 21)
+# ------------------------------------------------------------------------------
+cg_fsync_file() {
+  local target="${1:-}"
+  [[ -n "$target" && -e "$target" ]] || return 0
+  if command -v sync >/dev/null 2>&1; then
+    sync -- "$target" 2>/dev/null || true
+  fi
+  return 0
+}
+
+cg_list_network_mountpoints() {
+  cg_init_paths
+  local mounts_file="${CG_PROC_MOUNTS:-/proc/mounts}"
+  [[ -r "$mounts_file" ]] || return 0
+
+  local prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  awk -v pref="$prefix" '
+    $3 ~ /^(nfs|nfs4|cifs|smb3|smbfs|ncpfs|afs|9p|ceph|glusterfs|davfs|fuse\.(sshfs|rclone|s3fs|gcsfuse|gvfsd-fuse|curlftpfs))$/ {
+      mp = $2
+      gsub(/\\040/, " ", mp)
+      gsub(/\\011/, "\t", mp)
+      gsub(/\\134/, "\\", mp)
+      if (length(pref) > 0 && index(mp, pref) != 1) {
+        if (mp == "/") mp = pref
+        else mp = pref mp
+      }
+      if (!seen[mp]++) print mp
+    }
+  ' "$mounts_file" 2>/dev/null || true
+}
+
+cg_is_network_mount_path() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || return 1
+
+  local norm="$target"
+  while [[ "$norm" == *"//"* ]]; do
+    norm="${norm//\/\//\/}"
+  done
+  [[ "$norm" != "/" ]] && norm="${norm%/}"
+
+  local logical
+  logical="$(cg_path_to_logical "$norm")"
+
+  local mp mp_logical
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] || continue
+    [[ "$mp" != "/" ]] && mp="${mp%/}"
+    mp_logical="$(cg_path_to_logical "$mp")"
+    if [[ "$norm" == "$mp" || "$norm" == "${mp}/"* || "$logical" == "$mp_logical" || "$logical" == "${mp_logical}/"* ]]; then
+      return 0
+    fi
+  done < <(cg_list_network_mountpoints)
   return 1
 }
 

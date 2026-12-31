@@ -220,7 +220,7 @@ env["CG_REPO_GIT_URL"] = remote_repo
 env["CG_REPO_BRANCH"] = "main"
 env["PKEXEC_UID"] = "1000"
 
-proc = subprocess.Popen([cli, "update", "--apply"], stdout=w_fd, stderr=w_fd, env=env)
+proc = subprocess.Popen([cli, "update", "--apply", "--allow-unsigned"], stdout=w_fd, stderr=w_fd, env=env)
 os.close(w_fd)
 rc = proc.wait()
 try:

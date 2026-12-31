@@ -875,6 +875,12 @@ def format_milestone_cell(entry: dict, kind: str) -> str:
         state_txt = "Limpio"
     elif res == "threats_isolated":
         state_txt = f"{threats} aislada(s)" if threats > 0 else "Amenaza aislada"
+    elif res == "db_safe_alert":
+        state_txt = f"{threats} en alerta DB-Safe" if threats > 0 else "Alerta DB-Safe"
+    elif res == "alert_no_space":
+        state_txt = "Alerta (sin espacio)"
+    elif res == "canary_rollback":
+        state_txt = "Revertido (Canary)"
     elif res in ("os_safe_alert", "alert_only"):
         state_txt = f"{threats} en alerta" if threats > 0 else "Alerta"
     elif res == "error":
@@ -3337,6 +3343,26 @@ class TrayApplication:
                 on_final()
 
             if kind == "user_cancelled":
+                return
+            if rc == 65 and action_label == "self-update":
+                detail_sig = sanitize_error_text(err) or (
+                    "El commit remoto no cuenta con una firma criptográfica SSH verificada "
+                    "contra allowed_signers."
+                )
+                if self.confirm_dialog(
+                    "Verificación de firma SSH requerida",
+                    f"{detail_sig}\n\n"
+                    "¿Deseas continuar e instalar esta actualización bajo tu responsabilidad "
+                    "como administrador (--allow-unsigned)?",
+                    parent=parent_win,
+                ):
+                    if self.control_center is not None and self.control_center.window.get_visible():
+                        try:
+                            self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
+                            self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                    self.run_admin_action("self-update", "--allow-unsigned", parent=parent_win)
                 return
             if kind == "auth_denied":
                 self.show_error(

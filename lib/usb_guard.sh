@@ -428,7 +428,7 @@ cg_usb_scan() {
   fi
 
   # Crear job multi-tarea ANTES de enumerar archivos (find) para visibilidad inmediata en GUI
-  cg_job_create "preparing" "$scan_type" "0" "$owner_uid" "$usb_scope" "$mount_point" "$$" "Enumerando dispositivo…" "$session_user"
+  cg_job_create "preparing" "$scan_type" "0" "$owner_uid" "$usb_scope" "$mount_point" "$$" "Enumerando dispositivo…" "$session_user" || return $?
   local job_id="$CG_CURRENT_JOB_ID"
   local -a slot_args=(--owner-uid "$owner_uid")
   [[ "$light_parallel" == "true" ]] && slot_args+=(--light-parallel)
@@ -496,7 +496,9 @@ cg_usb_scan() {
   # Ejecutar motor confinado en streaming con watchdog de desmontaje, pausa SIGSTOP y cancelación
   cg_spawn_clamscan_engine "$out_tmp" "$count_tmp" --no-summary --max-filesize="${usb_max_mb}M" --file-list="$engine_filelist"
   local clam_pid="$CG_SPAWNED_ENGINE_PID"
-  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$files_total" --engine-pid "$clam_pid"
+  local clam_starttime
+  clam_starttime="$(_cg_job_proc_starttime "$clam_pid")"
+  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$files_total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
 
   local aborted_by_unmount="false"
   local aborted_by_cancel="false"
@@ -507,18 +509,14 @@ cg_usb_scan() {
   while kill -0 "$clam_pid" 2>/dev/null; do
     if cg_job_is_cancelled "$job_id"; then
       aborted_by_cancel="true"
-      command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-      kill -TERM "$clam_pid" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-      kill -CONT "$clam_pid" 2>/dev/null || true
+      cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+      cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
       break
     fi
     if ! _cg_usb_is_mounted "$mount_point"; then
       aborted_by_unmount="true"
-      command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-      kill -TERM "$clam_pid" 2>/dev/null || true
-      command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-      kill -CONT "$clam_pid" 2>/dev/null || true
+      cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+      cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
       break
     fi
     if cg_job_is_paused "$job_id"; then
@@ -527,10 +525,8 @@ cg_usb_scan() {
       p_ep="${CG_JOB_PAUSED_EPOCH:-0}"
       if [[ "$p_ep" =~ ^[0-9]+$ ]] && (( p_ep > 0 && (now_ep - p_ep) >= max_pause )); then
         aborted_by_pause_timeout="true"
-        command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$clam_pid" 2>/dev/null || true
-        kill -TERM "$clam_pid" 2>/dev/null || true
-        command -v pkill >/dev/null 2>&1 && pkill -CONT -P "$clam_pid" 2>/dev/null || true
-        kill -CONT "$clam_pid" 2>/dev/null || true
+        cg_job_signal_engine TERM "$clam_pid" "$clam_starttime" || true
+        cg_job_signal_engine CONT "$clam_pid" "$clam_starttime" || true
         cg_notify_send "normal" "info" "Workstation-ClamGuard: Análisis USB auto-cancelado" \
           "El análisis pausado en ${mount_point} fue cancelado automáticamente tras superar el límite de pausa."
         break
@@ -652,17 +648,24 @@ cg_usb_scan() {
           "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${threat_paths[$idx]}" >> "$log_file"
         break
       fi
+      local u_sha u_uid u_rc=0 u_act="alert_only"
+      u_sha="$(sha256sum -- "${threat_paths[$idx]}" 2>/dev/null | awk '{print $1}' || echo unknown)"
+      u_uid="$(stat -c '%u' -- "${threat_paths[$idx]}" 2>/dev/null || echo "$owner_uid")"
       qid=""
-      if qid="$(cg_quarantine_isolate --print-qid "${threat_paths[$idx]}" "${threat_names[$idx]}" "usb")"; then
+      qid="$(cg_quarantine_isolate --print-qid "${threat_paths[$idx]}" "${threat_names[$idx]}" "usb")" || u_rc=$?
+      if (( u_rc == 0 )) && [[ -n "$qid" ]]; then
         CG_LAST_QID="$qid"
+        u_act="quarantined"
         isolated_count=$((isolated_count + 1))
         printf '%s [QUARANTINED-USB] QID=%s THREAT=%s PATH=%s\n' \
           "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "${threat_names[$idx]}" "${threat_paths[$idx]}" >> "$log_file"
       else
+        (( u_rc == 28 )) && u_act="alert_no_space"
         alert_count=$((alert_count + 1))
-        printf '%s [ALERT-ONLY-USB] (fallo aislamiento) THREAT=%s PATH=%s\n' \
-          "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${threat_names[$idx]}" "${threat_paths[$idx]}" >> "$log_file"
+        printf '%s [ALERT-ONLY-USB] (fallo aislamiento rc=%s) THREAT=%s PATH=%s\n' \
+          "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$u_rc" "${threat_names[$idx]}" "${threat_paths[$idx]}" >> "$log_file"
       fi
+      cg_threats_record "$scan_type" "$u_uid" "$usb_scope" "${threat_names[$idx]}" "$u_sha" "$u_act" "${qid:-}"
       if declare -F cg_plugins_emit >/dev/null 2>&1; then
         cg_plugins_emit "on_threat_detected" "SCAN_TYPE=${scan_type}" "TARGET_PATH=${threat_paths[$idx]}" "THREAT_NAME=${threat_names[$idx]}" "QUARANTINE_ID=${qid:-}" "EXIT_CODE=1"
       fi
@@ -672,8 +675,12 @@ cg_usb_scan() {
     cg_log_warn "USB ${mount_point}: ${isolated_count} amenaza(s) aislada(s), ${alert_count} solo-alerta."
   else
     for (( idx = 0; idx < total_threats; idx++ )); do
+      local u_sha u_uid
+      u_sha="$(sha256sum -- "${threat_paths[$idx]}" 2>/dev/null | awk '{print $1}' || echo unknown)"
+      u_uid="$(stat -c '%u' -- "${threat_paths[$idx]}" 2>/dev/null || echo "$owner_uid")"
       printf '%s [ALERT-ONLY-USB] THREAT=%s PATH=%s\n' \
         "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${threat_names[$idx]}" "${threat_paths[$idx]}" >> "$log_file"
+      cg_threats_record "$scan_type" "$u_uid" "$usb_scope" "${threat_names[$idx]}" "$u_sha" "alert_only" ""
       if declare -F cg_plugins_emit >/dev/null 2>&1; then
         cg_plugins_emit "on_threat_detected" "SCAN_TYPE=${scan_type}" "TARGET_PATH=${threat_paths[$idx]}" "THREAT_NAME=${threat_names[$idx]}" "EXIT_CODE=1"
       fi

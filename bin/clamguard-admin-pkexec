@@ -226,8 +226,14 @@ case "$ACTION" in
     cg_realtime_sync_clamd_config
     ;;
   self-update)
-    [[ $# -eq 0 ]] || exit 64
-    cg_update_apply
+    if [[ $# -eq 0 ]]; then
+      cg_update_apply
+    elif [[ $# -eq 1 && "$1" == "--allow-unsigned" ]]; then
+      cg_update_apply --allow-unsigned
+    else
+      cg_log_error "Uso: self-update [--allow-unsigned]"
+      exit 64
+    fi
     ;;
   exclusions-add)
     [[ $# -ge 2 && $# -le 3 ]] || { cg_log_error "Uso: exclusions-add <SCOPE> <B64URL_PATTERN> [B64URL_LABEL]"; exit 64; }

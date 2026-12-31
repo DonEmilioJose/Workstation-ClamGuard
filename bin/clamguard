@@ -113,14 +113,14 @@ Subcomandos disponibles:
   whitelist <list|add|remove|trust-qid> [ARCHIVO|SHA256|QID] [ETIQUETA]
       Gestiona la lista blanca criptográfica SHA-256 (.fp nativo de ClamAV).
 
-  history [--limit N]
-      Muestra los últimos N eventos de escaneo/actividad registrados (sin root).
+  history [--threats] [--limit N]
+      Muestra los últimos N eventos de escaneo/actividad (o el libro mayor forense inmune con --threats) sin root.
 
   self-test
       Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
 
-  update [--check|--apply] [--json]
-      Comprueba sin contraseña o instala actualizaciones desde el repositorio oficial (Polkit admin).
+  update [--check|--apply] [--allow-unsigned] [--json]
+      Comprueba sin contraseña o instala actualizaciones verificando firma SSH allowed_signers (Polkit admin).
 
   about [--json]
       Muestra versión, licencia GPL-2.0-or-later, créditos y aviso legal de marcas (sin root).
@@ -288,6 +288,7 @@ cg_cmd_status() {
   cg_query_quarantine_info
   cg_pause_query
   cg_activity_read
+  cg_threats_query_summary
   local last_scan
   last_scan="$(cg_query_last_scan)"
 
@@ -377,6 +378,12 @@ cg_cmd_status() {
       "$(cg_json_escape "${CG_MS_FULL_TS:-never}")" "${CG_MS_FULL_EPOCH:-0}" "${CG_MS_FULL_AGE_MIN:--1}" "${CG_MS_FULL_FILES:-0}" "${CG_MS_FULL_THREATS:-0}" "$(cg_json_escape "${CG_MS_FULL_RESULT:-never}")"
     printf '    "system": {"timestamp": "%s", "epoch": %s, "age_minutes": %s, "files_scanned": %s, "threats_found": %s, "result": "%s"}\n' \
       "$(cg_json_escape "${CG_MS_SYSTEM_TS:-never}")" "${CG_MS_SYSTEM_EPOCH:-0}" "${CG_MS_SYSTEM_AGE_MIN:--1}" "${CG_MS_SYSTEM_FILES:-0}" "${CG_MS_SYSTEM_THREATS:-0}" "$(cg_json_escape "${CG_MS_SYSTEM_RESULT:-never}")"
+    printf '  },\n'
+    printf '  "threats_ledger": {\n'
+    printf '    "total_incidents": %s,\n' "${CG_THREATS_TOTAL_COUNT:-0}"
+    printf '    "last_timestamp": "%s",\n' "$(cg_json_escape "${CG_THREATS_LAST_ISO:-never}")"
+    printf '    "last_threat": "%s",\n' "$(cg_json_escape "${CG_THREATS_LAST_THREAT:-}")"
+    printf '    "last_action": "%s"\n' "$(cg_json_escape "${CG_THREATS_LAST_ACTION:-}")"
     printf '  },\n'
     printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
     printf '}\n'
@@ -1141,12 +1148,14 @@ cg_cmd_tray() {
 cg_cmd_update() {
   local mode="apply"
   local json_mode="false"
+  local allow_unsigned="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --check) mode="check" ;;
-      --apply) mode="apply" ;;
-      --json)  json_mode="true" ;;
-      --yes)   ;;
+      --check)          mode="check" ;;
+      --apply)          mode="apply" ;;
+      --allow-unsigned) allow_unsigned="true" ;;
+      --json)           json_mode="true" ;;
+      --yes)            ;;
       *)
         cg_log_error "Opción no reconocida para 'update': $1"
         return 1
@@ -1162,7 +1171,11 @@ cg_cmd_update() {
       cg_update_check
     fi
   else
-    cg_update_apply
+    if [[ "$allow_unsigned" == "true" ]]; then
+      cg_update_apply --allow-unsigned
+    else
+      cg_update_apply
+    fi
   fi
 }
 

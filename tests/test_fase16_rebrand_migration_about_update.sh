@@ -256,9 +256,9 @@ CHK2_JSON="$(CG_REPO_GIT_URL="$REMOTE_BARE" "${REPO_ROOT}/bin/clamguard" update 
 assert_contains "$CHK2_JSON" '"status": "update_available"' "update --check detecta actualización disponible (update_available)"
 assert_contains "$CHK2_JSON" "\"remote_commit\": \"${COMMIT_2}\"" "update --check reporta hash remoto actualizado"
 
-# Aplicar actualización completa contra el remoto bare
+# Aplicar actualización completa contra el remoto bare (ADR-017: commit sintético local sin firma SSH)
 UPD_RC=0
-CG_REPO_GIT_URL="$REMOTE_BARE" "${REPO_ROOT}/bin/clamguard" update >/dev/null 2>&1 || UPD_RC=$?
+CG_REPO_GIT_URL="$REMOTE_BARE" "${REPO_ROOT}/bin/clamguard" update --allow-unsigned >/dev/null 2>&1 || UPD_RC=$?
 assert_eq "0" "$UPD_RC" "clamguard update clona, valida sintaxis e instala con rc=0"
 assert_contains "$(cat "${CG_ROOT_PREFIX}/usr/local/share/clamguard/BUILD_INFO")" "CG_BUILD_COMMIT=\"${COMMIT_2}\"" "BUILD_INFO actualizado al nuevo commit remoto"
 
@@ -268,7 +268,7 @@ assert_contains "$CHK3_JSON" '"status": "up_to_date"' "Tras clamguard update el 
 # Verificar delegación Polkit Nivel 3 como usuario estándar (sin CG_ALLOW_NONROOT_SANDBOX)
 : > "$PKEXEC_LOG"
 DELEG_RC=0
-CG_ALLOW_NONROOT_SANDBOX=0 CG_REPO_GIT_URL="$REMOTE_BARE" "${REPO_ROOT}/bin/clamguard" update >/dev/null 2>&1 || DELEG_RC=$?
+CG_ALLOW_NONROOT_SANDBOX=0 CG_REPO_GIT_URL="$REMOTE_BARE" "${REPO_ROOT}/bin/clamguard" update --allow-unsigned >/dev/null 2>&1 || DELEG_RC=$?
 assert_eq "0" "$DELEG_RC" "clamguard update sin root delega vía pkexec con rc=0"
 assert_contains "$(cat "$PKEXEC_LOG")" "clamguard-admin-pkexec self-update" "Delegación Polkit Nivel 3 invoca clamguard-admin-pkexec self-update"
 

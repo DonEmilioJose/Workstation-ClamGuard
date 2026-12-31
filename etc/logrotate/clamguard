@@ -1,4 +1,5 @@
-/var/log/clamav/incremental-*.log /var/log/clamav/full-*.log /var/log/clamav/path-*.log /var/log/clamav/usb-*.log /var/log/clamav/plugins.log {
+/var/log/clamav/incremental-*.log /var/log/clamav/full-*.log /var/log/clamav/path-*.log /var/log/clamav/usb-*.log /var/log/clamav/device-*.log /var/log/clamav/system-*.log /var/log/clamav/self-update.log /var/log/clamav/plugins.log {
+    su root adm
     daily
     rotate 30
     maxage 30
@@ -6,5 +7,7 @@
     delaycompress
     missingok
     notifempty
+    nomail
+    nocopytruncate
     create 0640 root adm
 }

@@ -15,6 +15,8 @@ fi
 readonly CG_HISTORY_HEADER=$'TIMESTAMP_ISO\tEVENT_TYPE\tOWNER_UID\tPUBLIC_SCOPE\tFILES_SCANNED\tTHREATS_FOUND\tDURATION_SEC\tRESULT'
 readonly CG_HISTORY_MAX_ROWS=50
 readonly CG_MILESTONES_HEADER=$'KEY\tTIMESTAMP_ISO\tEPOCH\tFILES_SCANNED\tTHREATS_FOUND\tRESULT'
+readonly CG_THREATS_HEADER=$'INCIDENT_ID\tTIMESTAMP_ISO\tSCAN_TYPE\tOWNER_UID\tPUBLIC_SCOPE\tTHREAT_NAME\tSHA256\tACTION_TAKEN\tQID'
+readonly CG_THREATS_MAX_ROWS=5000
 
 # ------------------------------------------------------------------------------
 # Helpers de privacidad DAC y resolución de caché por usuario
@@ -504,8 +506,10 @@ cg_activity_cancel() {
 
 cg_history_list() {
   local limit="50"
+  local show_threats="false"
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --threats) show_threats="true" ;;
       --limit) shift; limit="${1:-50}" ;;
       --limit=*) limit="${1#*=}" ;;
       *)
@@ -515,6 +519,10 @@ cg_history_list() {
     esac
     shift
   done
+  if [[ "$show_threats" == "true" ]]; then
+    cg_threats_list --limit "$limit"
+    return $?
+  fi
   [[ "$limit" =~ ^[0-9]+$ && "$limit" -gt 0 ]] || limit="50"
 
   cg_init_paths
@@ -785,5 +793,152 @@ cg_milestones_query() {
       fi
       printf -v "CG_MS_${u}_AGE_MIN" '%s' "$age_m"
     fi
+  done
+}
+
+# ------------------------------------------------------------------------------
+# Libro Mayor Forense Inmune de Amenazas (ADR-017 / Fase 21: threats.tsv)
+# Fuera del anillo de 50 filas de history.tsv, con privacidad DAC (0644) y sync
+# ------------------------------------------------------------------------------
+_cg_threats_new_id() {
+  local ts hex
+  ts="$(date -u '+%Y%m%d%H%M%S')"
+  hex="$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  if [[ ! "$hex" =~ ^[a-f0-9]{6}$ ]]; then
+    hex="$(printf '%06x' "$(( (RANDOM << 8) ^ RANDOM ^ $$ ))")"
+    hex="${hex:0:6}"
+  fi
+  printf 'T-%s-%s\n' "$ts" "$hex"
+}
+
+cg_threats_record() {
+  local scan_type="${1:-scan}"
+  local owner_uid="${2:-0}"
+  local scope_in="${3:-system}"
+  local threat_name="${4:-Unknown-Threat}"
+  local sha256="${5:-unknown}"
+  local action_taken="${6:-alert_only}"
+  local qid="${7:-}"
+
+  cg_init_paths
+  local inc_id now_iso pub_scope safe_threat safe_action safe_sha safe_qid
+  inc_id="$(_cg_threats_new_id)"
+  now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+  # Garantizar privacidad DAC: nunca persistir rutas privadas crudas en threats.tsv (0644)
+  if [[ "$scope_in" == /home/*/* || "$scope_in" == "${CG_ROOT_PREFIX%/}/home/"*/* ]]; then
+    pub_scope="$(cg_activity_sanitize_scope "path" "$scope_in")"
+  else
+    pub_scope="$scope_in"
+  fi
+  pub_scope="$(cg_sanitize_display_text "${pub_scope:-system}")"
+  safe_threat="$(cg_sanitize_display_text "${threat_name:-Unknown-Threat}")"
+  safe_action="$(cg_sanitize_display_text "${action_taken:-alert_only}")"
+  safe_sha="$(cg_sanitize_display_text "${sha256:-unknown}")"
+  safe_qid="$(cg_sanitize_display_text "${qid:-}")"
+  [[ "$owner_uid" =~ ^[0-9]+$ ]] || owner_uid="0"
+
+  local row
+  row="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$inc_id" "$now_iso" "$scan_type" "$owner_uid" "$pub_scope" \
+    "$safe_threat" "$safe_sha" "$safe_action" "$safe_qid")"
+
+  if cg_is_root; then
+    mkdir -p "$CG_STATE_DIR" "$CG_LOCK_DIR" 2>/dev/null || return 0
+    local lock_file="${CG_LOCK_DIR}/clamguard-threats.lock"
+    (
+      flock -x -w 5 9 || exit 0
+      if [[ ! -f "$CG_THREATS_LEDGER_FILE" ]]; then
+        printf '%s\n' "$CG_THREATS_HEADER" > "$CG_THREATS_LEDGER_FILE"
+        chmod 0644 "$CG_THREATS_LEDGER_FILE" 2>/dev/null || true
+      fi
+      printf '%s\n' "$row" >> "$CG_THREATS_LEDGER_FILE"
+      local row_cnt
+      row_cnt="$(wc -l < "$CG_THREATS_LEDGER_FILE" 2>/dev/null | tr -d ' ' || echo 0)"
+      if [[ "$row_cnt" =~ ^[0-9]+$ ]] && (( row_cnt > CG_THREATS_MAX_ROWS + 1 )); then
+        local tmp_t=""
+        if tmp_t="$(mktemp "${CG_STATE_DIR}/.threats.XXXXXX" 2>/dev/null)"; then
+          {
+            printf '%s\n' "$CG_THREATS_HEADER"
+            tail -n +2 "$CG_THREATS_LEDGER_FILE" | tail -n "$CG_THREATS_MAX_ROWS"
+          } > "$tmp_t"
+          chmod 0644 "$tmp_t" 2>/dev/null || true
+          cg_fsync_file "$tmp_t"
+          mv -f "$tmp_t" "$CG_THREATS_LEDGER_FILE" 2>/dev/null || rm -f "$tmp_t" 2>/dev/null || true
+        fi
+      fi
+      cg_fsync_file "$CG_THREATS_LEDGER_FILE"
+    ) 9>"$lock_file" 2>/dev/null || true
+  else
+    local udir=""
+    udir="$(_cg_activity_resolve_user_cache_dir "${EUID:-$(id -u)}" 2>/dev/null || true)"
+    if [[ -n "$udir" ]]; then
+      mkdir -p "$udir" 2>/dev/null || return 0
+      chmod 0700 "$udir" 2>/dev/null || true
+      local uth="${udir}/threats.tsv"
+      if [[ ! -f "$uth" ]]; then
+        printf '%s\n' "$CG_THREATS_HEADER" > "$uth"
+        chmod 0600 "$uth" 2>/dev/null || true
+      fi
+      printf '%s\n' "$row" >> "$uth"
+      cg_fsync_file "$uth"
+    fi
+  fi
+}
+
+cg_threats_query_summary() {
+  cg_init_paths
+  CG_THREATS_TOTAL_COUNT=0
+  CG_THREATS_LAST_ISO="never"
+  CG_THREATS_LAST_THREAT=""
+  CG_THREATS_LAST_ACTION=""
+
+  if [[ -r "$CG_THREATS_LEDGER_FILE" && ! -L "$CG_THREATS_LEDGER_FILE" ]]; then
+    local total=0 last_line=""
+    total="$(awk 'NR > 1 && NF > 0 { c++ } END { print c+0 }' "$CG_THREATS_LEDGER_FILE" 2>/dev/null || echo 0)"
+    CG_THREATS_TOTAL_COUNT="${total:-0}"
+    if (( CG_THREATS_TOTAL_COUNT > 0 )); then
+      last_line="$(awk 'NR > 1 && NF > 0 { last = $0 } END { print last }' "$CG_THREATS_LEDGER_FILE" 2>/dev/null || true)"
+      if [[ -n "$last_line" ]]; then
+        local _id _ts _st _uid _sc _th _sh _ac _qd
+        IFS=$'\t' read -r _id _ts _st _uid _sc _th _sh _ac _qd <<< "$last_line"
+        CG_THREATS_LAST_ISO="${_ts:-never}"
+        CG_THREATS_LAST_THREAT="${_th:-}"
+        CG_THREATS_LAST_ACTION="${_ac:-}"
+      fi
+    fi
+  fi
+}
+
+cg_threats_list() {
+  local limit="50"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --limit) shift; limit="${1:-50}" ;;
+      --limit=*) limit="${1#*=}" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'history --threats': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+  [[ "$limit" =~ ^[0-9]+$ && "$limit" -gt 0 ]] || limit="50"
+
+  cg_init_paths
+  if [[ ! -r "$CG_THREATS_LEDGER_FILE" ]]; then
+    cg_log_info "Sin incidentes de amenazas registrados en el libro mayor (${CG_THREATS_LEDGER_FILE})."
+    return 0
+  fi
+
+  printf '%-25s %-20s %-11s %-5s %-18s %-22s %-16s %s\n' \
+    "INCIDENT_ID" "TIMESTAMP_UTC" "TIPO" "UID" "AMBITO" "AMENAZA" "ACCION" "QID"
+  printf '%-25s %-20s %-11s %-5s %-18s %-22s %-16s %s\n' \
+    "-------------------------" "--------------------" "-----------" "-----" "------------------" "----------------------" "----------------" "---"
+
+  tail -n +2 "$CG_THREATS_LEDGER_FILE" | tail -n "$limit" | while IFS=$'\t' read -r iid ts st uid scope th sha act qid; do
+    [[ -n "$iid" ]] || continue
+    printf '%-25s %-20s %-11s %-5s %-18s %-22s %-16s %s\n' \
+      "$iid" "$ts" "${st:0:11}" "$uid" "${scope:0:18}" "${th:0:22}" "${act:0:16}" "${qid:--}"
   done
 }

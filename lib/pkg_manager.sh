@@ -1078,6 +1078,17 @@ EOF
     chmod 0644 "$CG_LICENSE_FILE"
   fi
 
+  if [[ -f "${repo_root}/etc/allowed_signers" ]]; then
+    if [[ "${repo_root}/etc/allowed_signers" != "$CG_ALLOWED_SIGNERS_SHARE" ]]; then
+      cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_SHARE"
+      chmod 0644 "$CG_ALLOWED_SIGNERS_SHARE"
+    fi
+    if [[ ! -f "$CG_ALLOWED_SIGNERS_ETC" ]]; then
+      cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_ETC"
+      chmod 0644 "$CG_ALLOWED_SIGNERS_ETC"
+    fi
+  fi
+
   local build_commit="release-${CG_VERSION}"
   if command -v git >/dev/null 2>&1 && [[ -d "${repo_root}/.git" ]]; then
     local _gsha=""

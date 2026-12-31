@@ -73,7 +73,135 @@ _cg_manifest_update_status_unlocked() {
   ' "$CG_MANIFEST_PATH" > "$tmp_file"
 
   chmod 0600 "$tmp_file"
+  cg_fsync_file "$tmp_file"
   mv -f "$tmp_file" "$CG_MANIFEST_PATH"
+  cg_fsync_file "$CG_MANIFEST_PATH"
+}
+
+# ------------------------------------------------------------------------------
+# Política DB-Safe en /home y Guarda de Capacidad/Inodos (ADR-017 / Fase 21)
+# ------------------------------------------------------------------------------
+cg_is_protected_home_database() {
+  local filepath="${1:-}"
+  [[ -n "$filepath" && -f "$filepath" && ! -L "$filepath" ]] || return 1
+
+  local logical
+  logical="$(cg_path_to_logical "$filepath")"
+  [[ "$logical" == /home/* ]] || return 1
+
+  # 1. Magic binario (SQLite 3, SQLite WAL, DuckDB)
+  local hex16=""
+  hex16="$(od -An -tx1 -N16 -- "$filepath" 2>/dev/null | tr -d ' \n\r\t' || true)"
+  if [[ "$hex16" == "53514c69746520666f726d6174203300"* ]]; then
+    return 0
+  fi
+  if [[ "$hex16" == "377f0682"* || "$hex16" == "377f0683"* ]]; then
+    return 0
+  fi
+  if (( ${#hex16} >= 24 )) && [[ "${hex16:16:8}" == "4455434b" ]]; then
+    return 0
+  fi
+
+  # 2. Extensiones canónicas y estructura de cluster (LevelDB / PostgreSQL)
+  local base low_base parent_dir grand_dir
+  base="$(basename -- "$filepath")"
+  low_base="${base,,}"
+  case "$low_base" in
+    *.sqlite|*.sqlite3|*.sqlite-wal|*.sqlite-shm|*.sqlite-journal|*.db|*.db3|*.db-wal|*.db-shm|*.duckdb|*.duckdb.wal|*.ibd|*.frm|*.myd|*.myi)
+      return 0
+      ;;
+  esac
+
+  parent_dir="$(dirname -- "$filepath")"
+  grand_dir="$(dirname -- "$parent_dir")"
+  if [[ "$low_base" == *.ldb && -f "${parent_dir}/CURRENT" ]]; then
+    return 0
+  fi
+  if [[ -f "${parent_dir}/PG_VERSION" || -f "${grand_dir}/PG_VERSION" ]]; then
+    return 0
+  fi
+
+  # 3. Descriptor abierto por motor de BD activo (o override determinista en sandbox)
+  local abs_path=""
+  abs_path="$(cd -- "$parent_dir" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$base" || printf '%s' "$filepath")"
+  if [[ -n "${CG_TEST_DB_OPEN_FILES:-}" ]]; then
+    local _item
+    while IFS= read -r _item; do
+      [[ -n "$_item" ]] || continue
+      if [[ "$_item" == "$filepath" || "$_item" == "$abs_path" || "$_item" == "$logical" ]]; then
+        return 0
+      fi
+    done < <(printf '%s\n' "$CG_TEST_DB_OPEN_FILES" | tr '|' '\n')
+  fi
+
+  local proc_root="${CG_TEST_PROC_DIR:-/proc}"
+  local pdir comm fd_link target_fd
+  shopt -s nullglob
+  for pdir in "${proc_root}"/[0-9]*; do
+    [[ -r "${pdir}/comm" && -d "${pdir}/fd" ]] || continue
+    IFS= read -r comm < "${pdir}/comm" 2>/dev/null || continue
+    case "$comm" in
+      postgres|mariadbd|mysqld|mongod|redis-server|duckdb|sqlite3)
+        for fd_link in "${pdir}/fd"/*; do
+          target_fd="$(readlink -- "$fd_link" 2>/dev/null || true)"
+          if [[ "$target_fd" == "$abs_path" || "$target_fd" == "$filepath" ]]; then
+            shopt -u nullglob
+            return 0
+          fi
+        done
+        ;;
+    esac
+  done
+  shopt -u nullglob
+
+  return 1
+}
+
+cg_quarantine_check_capacity() {
+  local needed_bytes="${1:-0}"
+  local src_path="${2:-}"
+  cg_init_paths
+  mkdir -p "$CG_QUARANTINE_DIR" 2>/dev/null || return 28
+
+  local min_mb="${CG_QUARANTINE_MIN_FREE_MB:-64}"
+  [[ "$min_mb" =~ ^[0-9]+$ ]] || min_mb=64
+  local min_inodes=16
+
+  local avail_kb="" avail_inodes=""
+  if [[ -n "${CG_SIMULATE_QUARANTINE_AVAIL_KB:-}" ]]; then
+    avail_kb="$CG_SIMULATE_QUARANTINE_AVAIL_KB"
+  elif command -v df >/dev/null 2>&1; then
+    avail_kb="$(df -Pk "$CG_QUARANTINE_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  fi
+
+  if [[ -n "${CG_SIMULATE_QUARANTINE_AVAIL_INODES:-}" ]]; then
+    avail_inodes="$CG_SIMULATE_QUARANTINE_AVAIL_INODES"
+  elif command -v df >/dev/null 2>&1; then
+    avail_inodes="$(df -Pi "$CG_QUARANTINE_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  fi
+
+  if [[ "$avail_inodes" =~ ^[0-9]+$ ]] && (( avail_inodes < min_inodes )); then
+    cg_log_error "Capacidad insuficiente (ENOSPC): inodos libres (${avail_inodes}) por debajo del mínimo (${min_inodes}) en '${CG_QUARANTINE_DIR}'."
+    return 28
+  fi
+
+  local req_kb=$(( min_mb * 1024 ))
+  local same_dev="false"
+  if [[ -n "$src_path" && -e "$src_path" ]]; then
+    local src_dev dst_dev
+    src_dev="$(stat -c '%d' -- "$src_path" 2>/dev/null || echo 1)"
+    dst_dev="$(stat -c '%d' -- "$CG_QUARANTINE_DIR" 2>/dev/null || echo 2)"
+    [[ "$src_dev" == "$dst_dev" ]] && same_dev="true"
+  fi
+  if [[ "$same_dev" != "true" && "$needed_bytes" =~ ^[0-9]+$ ]] && (( needed_bytes > 0 )); then
+    req_kb=$(( req_kb + (needed_bytes + 1023) / 1024 ))
+  fi
+
+  if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < req_kb )); then
+    cg_log_error "Capacidad insuficiente (ENOSPC): disponibles ${avail_kb} KiB < requeridos ${req_kb} KiB en '${CG_QUARANTINE_DIR}'."
+    return 28
+  fi
+  return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -183,7 +311,25 @@ cg_quarantine_isolate() {
   sha256="$(sha256sum -- "$abs_path" | awk '{print $1}')"
   orig_path_b64="$(cg_b64_encode "$record_path")"
 
+  # Captura forense DFIR previa al movimiento (MACB, GID/inodo y xattrs user.xdg.*)
+  local orig_gid orig_group orig_inode orig_dev mtime_ep atime_ep ctime_ep btime_ep
+  IFS=' ' read -r orig_gid orig_group orig_inode orig_dev mtime_ep atime_ep ctime_ep btime_ep \
+    <<< "$(stat -c '%g %G %i %d %Y %X %Z %W' -- "$abs_path" 2>/dev/null || printf '0 root 0 0 0 0 0 0')"
+  orig_group="$(cg_quarantine_sanitize_field "${orig_group:-root}")"
+
+  local xattr_origin_b64="" xattr_ref_b64="" xattr_dump_b64=""
+  if command -v getfattr >/dev/null 2>&1; then
+    local _xval=""
+    _xval="$(getfattr --only-values -n user.xdg.origin.url -- "$abs_path" 2>/dev/null || true)"
+    [[ -n "$_xval" ]] && xattr_origin_b64="$(cg_b64_encode "$_xval")"
+    _xval="$(getfattr --only-values -n user.xdg.referrer.url -- "$abs_path" 2>/dev/null || true)"
+    [[ -n "$_xval" ]] && xattr_ref_b64="$(cg_b64_encode "$_xval")"
+    _xval="$(getfattr -d -m '^user\.' -e base64 -- "$abs_path" 2>/dev/null || true)"
+    [[ -n "$_xval" ]] && xattr_dump_b64="$(cg_b64_encode "$_xval")"
+  fi
+
   cg_quarantine_init
+  cg_quarantine_check_capacity "$size_bytes" "$abs_path" || return $?
   local lock_file="${CG_LOCK_DIR}/clamguard-manifest.lock"
   local qid_tmp
   qid_tmp="$(mktemp "${CG_QUARANTINE_DIR}/.qid.XXXXXX")"
@@ -192,7 +338,7 @@ cg_quarantine_isolate() {
   (
     flock -x -w 10 9 || exit 1
 
-    local local_qid blob_path verify_sha
+    local local_qid blob_path meta_path verify_sha
     local_qid="$(cg_quarantine_generate_qid)"
     stored_filename="${local_qid}.quar"
     blob_path="${CG_QUARANTINE_DIR}/blobs/${stored_filename}"
@@ -203,6 +349,7 @@ cg_quarantine_isolate() {
       stored_filename="${local_qid}.quar"
       blob_path="${CG_QUARANTINE_DIR}/blobs/${stored_filename}"
     done
+    meta_path="${CG_QUARANTINE_DIR}/blobs/${local_qid}.meta"
 
     mv -- "$abs_path" "$blob_path"
     verify_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
@@ -215,12 +362,40 @@ cg_quarantine_isolate() {
       chown 0:0 -- "$blob_path" 2>/dev/null || true
     fi
     chmod 0000 -- "$blob_path"
+    cg_fsync_file "$blob_path"
+
+    {
+      printf 'QID="%s"\n' "$local_qid"
+      printf 'CAPTURED_UTC="%s"\n' "$ts_iso"
+      printf 'ORIG_UID="%s"\n' "$owner_uid"
+      printf 'ORIG_GID="%s"\n' "${orig_gid:-0}"
+      printf 'ORIG_USER="%s"\n' "$owner_user"
+      printf 'ORIG_GROUP="%s"\n' "${orig_group:-root}"
+      printf 'ORIG_MODE="%s"\n' "$orig_mode"
+      printf 'SIZE_BYTES="%s"\n' "$size_bytes"
+      printf 'INODE="%s"\n' "${orig_inode:-0}"
+      printf 'DEVICE_ID="%s"\n' "${orig_dev:-0}"
+      printf 'SHA256="%s"\n' "$sha256"
+      printf 'MTIME_EPOCH="%s"\n' "${mtime_ep:-0}"
+      printf 'ATIME_EPOCH="%s"\n' "${atime_ep:-0}"
+      printf 'CTIME_EPOCH="%s"\n' "${ctime_ep:-0}"
+      printf 'BTIME_EPOCH="%s"\n' "${btime_ep:-0}"
+      printf 'XATTR_ORIGIN_URL_B64="%s"\n' "$xattr_origin_b64"
+      printf 'XATTR_REFERRER_URL_B64="%s"\n' "$xattr_ref_b64"
+      printf 'XATTR_USER_DUMP_B64="%s"\n' "$xattr_dump_b64"
+    } > "$meta_path"
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      chown 0:0 -- "$meta_path" 2>/dev/null || true
+    fi
+    chmod 0600 -- "$meta_path"
+    cg_fsync_file "$meta_path"
 
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$local_qid" "$ts_iso" "$owner_uid" "$owner_user" "$origin_type" \
       "$threat_name" "$sha256" "$size_bytes" "$orig_mode" "$orig_path_b64" \
       "$stored_filename" "quarantined" >> "$CG_MANIFEST_PATH"
     chmod 0600 "$CG_MANIFEST_PATH"
+    cg_fsync_file "$CG_MANIFEST_PATH"
 
     printf '%s\n' "$local_qid" > "$qid_tmp"
   ) 9>"$lock_file" || rc=$?
@@ -292,40 +467,53 @@ cg_quarantine_list() {
     return 0
   fi
 
-  printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
-    "QID" "TIMESTAMP_UTC" "OWNER" "ORIGIN" "STATUS" "THREAT" "ORIG_PATH"
-  printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
-    "-------------------------" "--------------------" "------------" "--------" "-----------" "------------------------" "---------"
-
-  local count=0
-  local qid ts uid user origin threat sha size mode path_b64 stored status decoded_path display_path
-  local line_no=0
-
-  while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
-    line_no=$((line_no + 1))
-    [[ "$line_no" -eq 1 ]] && continue
-    [[ -z "$qid" ]] && continue
-
-    if [[ -n "$filter_uid" && "$uid" != "$filter_uid" ]]; then
-      continue
-    fi
-    if [[ "$filter_status" != "all" && "$status" != "$filter_status" ]]; then
-      continue
-    fi
-
-    cg_b64_decode_to_var decoded_path "$path_b64"
-    display_path="$(cg_sanitize_display_text "$decoded_path")"
-    local display_threat
-    display_threat="$(cg_sanitize_display_text "$threat")"
-
+  local _list_rc=0
+  _cg_qlist_body() {
     printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
-      "$qid" "$ts" "${uid}:${user}" "$origin" "$status" "${display_threat:0:24}" "$display_path"
-    count=$((count + 1))
-  done < "$CG_MANIFEST_PATH"
+      "QID" "TIMESTAMP_UTC" "OWNER" "ORIGIN" "STATUS" "THREAT" "ORIG_PATH"
+    printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
+      "-------------------------" "--------------------" "------------" "--------" "-----------" "------------------------" "---------"
 
-  if [[ "$count" -eq 0 ]]; then
-    cg_log_info "No hay elementos en cuarentena que coincidan con el filtro."
+    local count=0
+    local qid ts uid user origin threat sha size mode path_b64 stored status decoded_path display_path
+    local line_no=0
+
+    while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
+      line_no=$((line_no + 1))
+      [[ "$line_no" -eq 1 ]] && continue
+      [[ -z "$qid" ]] && continue
+
+      if [[ -n "$filter_uid" && "$uid" != "$filter_uid" ]]; then
+        continue
+      fi
+      if [[ "$filter_status" != "all" && "$status" != "$filter_status" ]]; then
+        continue
+      fi
+
+      cg_b64_decode_to_var decoded_path "$path_b64"
+      display_path="$(cg_sanitize_display_text "$decoded_path")"
+      local display_threat
+      display_threat="$(cg_sanitize_display_text "$threat")"
+
+      printf '%-25s %-20s %-12s %-8s %-11s %-24s %s\n' \
+        "$qid" "$ts" "${uid}:${user}" "$origin" "$status" "${display_threat:0:24}" "$display_path"
+      count=$((count + 1))
+    done < "$CG_MANIFEST_PATH"
+
+    if [[ "$count" -eq 0 ]]; then
+      cg_log_info "No hay elementos en cuarentena que coincidan con el filtro."
+    fi
+  }
+
+  if cg_is_root && mkdir -p "$CG_LOCK_DIR" 2>/dev/null; then
+    (
+      flock -s -w 5 9 2>/dev/null || true
+      _cg_qlist_body
+    ) 9>"${CG_LOCK_DIR}/clamguard-manifest.lock" || _list_rc=$?
+  else
+    _cg_qlist_body || _list_rc=$?
   fi
+  return "$_list_rc"
 }
 
 # ------------------------------------------------------------------------------
@@ -371,64 +559,70 @@ cg_quarantine_verify() {
     return 0
   fi
 
-  local checked=0
-  local errors=0
-  local found_target="false"
-  local line_no=0
-  local qid ts uid user origin threat sha size mode path_b64 stored status blob_path actual_sha
+  mkdir -p "$CG_LOCK_DIR" 2>/dev/null || true
+  local _vrc=0
+  (
+    flock -s -w 5 9 2>/dev/null || true
+    local checked=0
+    local errors=0
+    local found_target="false"
+    local line_no=0
+    local qid ts uid user origin threat sha size mode path_b64 stored status blob_path actual_sha
 
-  while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
-    line_no=$((line_no + 1))
-    [[ "$line_no" -eq 1 ]] && continue
-    [[ -z "$qid" ]] && continue
+    while IFS=$'\t' read -r qid ts uid user origin threat sha size mode path_b64 stored status; do
+      line_no=$((line_no + 1))
+      [[ "$line_no" -eq 1 ]] && continue
+      [[ -z "$qid" ]] && continue
 
-    if [[ -n "$target_qid" ]]; then
-      [[ "$qid" == "$target_qid" ]] || continue
-      found_target="true"
-    else
-      [[ "$status" == "quarantined" ]] || continue
-    fi
+      if [[ -n "$target_qid" ]]; then
+        [[ "$qid" == "$target_qid" ]] || continue
+        found_target="true"
+      else
+        [[ "$status" == "quarantined" ]] || continue
+      fi
 
-    if [[ "$caller_uid" != "0" && "$uid" != "$caller_uid" ]]; then
-      if [[ -z "$target_qid" ]]; then
+      if [[ "$caller_uid" != "0" && "$uid" != "$caller_uid" ]]; then
+        if [[ -z "$target_qid" ]]; then
+          continue
+        fi
+        cg_log_error "Acceso denegado para verificar ${qid}."
+        exit 126
+      fi
+
+      checked=$((checked + 1))
+      blob_path="${CG_QUARANTINE_DIR}/blobs/${stored}"
+      if [[ ! -f "$blob_path" ]]; then
+        cg_log_error "Blob faltante para ${qid}: ${blob_path}"
+        errors=$((errors + 1))
         continue
       fi
-      cg_log_error "Acceso denegado para verificar ${qid}."
-      return 126
+
+      chmod 0400 -- "$blob_path"
+      actual_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
+      chmod 0000 -- "$blob_path"
+
+      if [[ "$actual_sha" == "$sha" ]]; then
+        cg_log_ok "Integridad SHA-256 verificada: ${qid}"
+      else
+        cg_log_error "Corrupción detectada en ${qid}: esperado=${sha}, actual=${actual_sha}"
+        errors=$((errors + 1))
+      fi
+    done < "$CG_MANIFEST_PATH"
+
+    if [[ -n "$target_qid" && "$found_target" != "true" ]]; then
+      cg_log_error "QID no encontrado en el manifiesto: ${target_qid}"
+      exit 1
     fi
 
-    checked=$((checked + 1))
-    blob_path="${CG_QUARANTINE_DIR}/blobs/${stored}"
-    if [[ ! -f "$blob_path" ]]; then
-      cg_log_error "Blob faltante para ${qid}: ${blob_path}"
-      errors=$((errors + 1))
-      continue
+    if (( errors > 0 )); then
+      exit 1
     fi
-
-    chmod 0400 -- "$blob_path"
-    actual_sha="$(sha256sum -- "$blob_path" | awk '{print $1}')"
-    chmod 0000 -- "$blob_path"
-
-    if [[ "$actual_sha" == "$sha" ]]; then
-      cg_log_ok "Integridad SHA-256 verificada: ${qid}"
-    else
-      cg_log_error "Corrupción detectada en ${qid}: esperado=${sha}, actual=${actual_sha}"
-      errors=$((errors + 1))
+    if (( checked == 0 )); then
+      cg_log_info "No hay elementos activos en cuarentena para verificar."
     fi
-  done < "$CG_MANIFEST_PATH"
-
-  if [[ -n "$target_qid" && "$found_target" != "true" ]]; then
-    cg_log_error "QID no encontrado en el manifiesto: ${target_qid}"
-    return 1
-  fi
-
-  if (( errors > 0 )); then
-    return 1
-  fi
-  if (( checked == 0 )); then
-    cg_log_info "No hay elementos activos en cuarentena para verificar."
-  fi
-  return 0
+    exit 0
+  ) 9>"${CG_LOCK_DIR}/clamguard-manifest.lock" || _vrc=$?
+  return "$_vrc"
 }
 
 # ------------------------------------------------------------------------------
@@ -676,6 +870,47 @@ cg_quarantine_restore() {
       exit 1
     fi
 
+    # Restaurar metadatos forenses (MACB mtime/atime y xattrs user.xdg.*) desde sidecar .meta
+    local meta_path="${CG_QUARANTINE_DIR}/blobs/${target_qid}.meta"
+    if [[ -r "$meta_path" && ! -L "$meta_path" ]]; then
+      local _ml _mk _mv _meta_mtime="" _meta_atime="" _meta_orig_url="" _meta_ref_url=""
+      while IFS= read -r _ml || [[ -n "$_ml" ]]; do
+        _ml="${_ml%$'\r'}"
+        [[ "$_ml" == *=* ]] || continue
+        _mk="${_ml%%=*}"
+        _mv="${_ml#*=}"
+        if [[ "$_mv" == \"*\" && ${#_mv} -ge 2 ]]; then
+          _mv="${_mv:1:${#_mv}-2}"
+        fi
+        case "$_mk" in
+          MTIME_EPOCH) _meta_mtime="$_mv" ;;
+          ATIME_EPOCH) _meta_atime="$_mv" ;;
+          XATTR_ORIGIN_URL_B64) _meta_orig_url="$_mv" ;;
+          XATTR_REFERRER_URL_B64) _meta_ref_url="$_mv" ;;
+        esac
+      done < "$meta_path"
+
+      if command -v setfattr >/dev/null 2>&1; then
+        local _dec_x=""
+        if [[ -n "$_meta_orig_url" ]]; then
+          cg_b64_decode_to_var _dec_x "$_meta_orig_url"
+          [[ -n "$_dec_x" ]] && setfattr -n user.xdg.origin.url -v "$_dec_x" -- "$dest_path" 2>/dev/null || true
+        fi
+        if [[ -n "$_meta_ref_url" ]]; then
+          cg_b64_decode_to_var _dec_x "$_meta_ref_url"
+          [[ -n "$_dec_x" ]] && setfattr -n user.xdg.referrer.url -v "$_dec_x" -- "$dest_path" 2>/dev/null || true
+        fi
+      fi
+      if [[ "$_meta_atime" =~ ^[0-9]+$ ]] && (( _meta_atime > 0 )); then
+        touch -h -a -d "@${_meta_atime}" -- "$dest_path" 2>/dev/null || true
+      fi
+      if [[ "$_meta_mtime" =~ ^[0-9]+$ ]] && (( _meta_mtime > 0 )); then
+        touch -h -m -d "@${_meta_mtime}" -- "$dest_path" 2>/dev/null || true
+      fi
+      rm -f -- "$meta_path" 2>/dev/null || true
+    fi
+
+    cg_fsync_file "$dest_path"
     _cg_manifest_update_status_unlocked "$target_qid" "restored"
     cg_log_ok "Elemento ${target_qid} restaurado con integridad SHA-256 verificada en: $(cg_sanitize_display_text "$dest_path")"
   ) 9>"$lock_file" || rc=$?
@@ -752,7 +987,7 @@ cg_quarantine_delete() {
       exit 1
     fi
 
-    rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}"
+    rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}" "${CG_QUARANTINE_DIR}/blobs/${target_qid}.meta"
     _cg_manifest_update_status_unlocked "$target_qid" "deleted"
     cg_log_ok "Elemento ${target_qid} eliminado definitivamente de la cuarentena."
   ) 9>"$lock_file" || rc=$?
@@ -828,7 +1063,7 @@ cg_quarantine_purge() {
       if [[ "$status" == "quarantined" ]]; then
         row_epoch="$(date -u -d "$ts" '+%s' 2>/dev/null || echo 0)"
         if [[ "$row_epoch" =~ ^[0-9]+$ ]] && (( row_epoch > 0 && (now_epoch - row_epoch) >= max_age_sec )); then
-          rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}"
+          rm -f -- "${CG_QUARANTINE_DIR}/blobs/${stored}" "${CG_QUARANTINE_DIR}/blobs/${qid}.meta"
           status="purged"
           purged_count=$((purged_count + 1))
         fi
@@ -840,7 +1075,9 @@ cg_quarantine_purge() {
     done < "$CG_MANIFEST_PATH"
 
     chmod 0600 "$tmp_file"
+    cg_fsync_file "$tmp_file"
     mv -f "$tmp_file" "$CG_MANIFEST_PATH"
+    cg_fsync_file "$CG_MANIFEST_PATH"
     cg_log_ok "Purga de cuarentena completada (>${days} días): ${purged_count} elementos purgados."
   ) 9>"$lock_file" || rc=$?
 
