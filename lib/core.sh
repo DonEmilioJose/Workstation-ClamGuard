@@ -14,6 +14,10 @@ CG_REPO_URL="${CG_REPO_URL:-https://github.com/DonEmilioJose/Workstation-ClamGua
 CG_ISSUES_URL="${CG_ISSUES_URL:-${CG_REPO_URL}/issues}"
 CG_REPO_GIT_URL="${CG_REPO_GIT_URL:-https://github.com/DonEmilioJose/Workstation-ClamGuard.git}"
 CG_REPO_BRANCH="${CG_REPO_BRANCH:-main}"
+CG_OFFICIAL_SIGNER_PRINCIPAL="ercasteran@gmail.com"
+CG_OFFICIAL_SIGNER_KEY_TYPE="ssh-ed25519"
+CG_OFFICIAL_SIGNER_PUBKEY="AAAAC3NzaC1lZDI1NTE5AAAAIC62UFzftpHFy/kHVi2xm4R+w4IUXNpp+TwTA+9jMIHM"
+CG_OFFICIAL_SIGNER_FINGERPRINT="SHA256:0oCgy6BZDlFENxXA3WXUBJ3Bd42svFrKPJ0OtD0dfk0"
 CG_ROOT_PREFIX="${CG_ROOT_PREFIX:-}"
 
 # ------------------------------------------------------------------------------

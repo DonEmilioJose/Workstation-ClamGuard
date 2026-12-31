@@ -119,8 +119,8 @@ Subcomandos disponibles:
   self-test
       Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
 
-  update [--check [--cached]|--refresh-cache [--quiet]|--apply|--cron|--mode <notify|unattended|manual>] [--allow-unsigned] [--json]
-      Comprueba con caché TTL ultraligera o aplica actualizaciones firmadas SSH sin contraseña (modo desatendido opcional).
+  update [--check [--cached]|--refresh-cache [--quiet]|--verify-key|--apply|--cron|--mode <notify|unattended|manual>] [--allow-unsigned] [--json]
+      Comprueba con caché TTL ultraligera, verifica la llave pública oficial o aplica actualizaciones firmadas SSH sin contraseña.
 
   about [--json]
       Muestra versión, licencia GPL-2.0-or-later, créditos y aviso legal de marcas (sin root).
@@ -1170,6 +1170,7 @@ cg_cmd_update() {
       --check)          action="check" ;;
       --cached)         cached_mode="true" ;;
       --refresh-cache)  action="refresh-cache" ;;
+      --verify-key)     action="verify-key" ;;
       --quiet)          quiet_mode="true" ;;
       --if-stale)       if_stale="true" ;;
       --apply)          action="apply" ;;
@@ -1206,6 +1207,13 @@ cg_cmd_update() {
       [[ "$quiet_mode" == "true" ]] && rf_args+=(--quiet)
       [[ "$if_stale" == "true" ]] && rf_args+=(--if-stale)
       cg_update_refresh_cache "${rf_args[@]}"
+      ;;
+    verify-key)
+      if [[ "$json_mode" == "true" ]]; then
+        cg_update_verify_key --json
+      else
+        cg_update_verify_key
+      fi
       ;;
     cron)
       cg_update_cron_run

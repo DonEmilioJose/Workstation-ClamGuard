@@ -2627,6 +2627,13 @@ class ControlCenterWindow:
         btn_apply_upd_mode.connect("clicked", self._on_apply_auto_update_mode)
         upd_grid.attach(btn_apply_upd_mode, 2, 0, 1, 1)
 
+        btn_verify_key = Gtk.Button(label="Verificar llave pública…")
+        btn_verify_key.set_tooltip_text(
+            "Comprueba manualmente si la llave pública SSH instalada coincide con la publicada en el repositorio oficial"
+        )
+        btn_verify_key.connect("clicked", lambda *_: self.app.verify_public_key_dialog(parent=self.window))
+        upd_grid.attach(btn_verify_key, 0, 1, 2, 1)
+
         upd_frame.add(upd_grid)
         vbox.pack_start(upd_frame, False, False, 0)
 
@@ -3294,6 +3301,74 @@ class TrayApplication:
 
         run_async_command([self.paths.cli_bin, "update", "--check", "--json"], on_done=_done)
 
+    def verify_public_key_dialog(self, parent=None):
+        parent_win = parent or (self.control_center.window if self.control_center else None)
+
+        def _done(rc, out, err):
+            data = {}
+            try:
+                data = json.loads(out) if out.strip() else {}
+            except Exception:
+                data = {}
+            if not data:
+                self.show_error(
+                    "No se pudo verificar la llave pública",
+                    sanitize_error_text(err) or f"Error al ejecutar verificación (rc={rc}).",
+                    parent=parent_win,
+                )
+                return
+
+            status = data.get("status", "unknown")
+            loc_fp = data.get("local_fingerprint") or "no disponible"
+            loc_pr = data.get("local_principal") or "n/a"
+            loc_kt = data.get("local_key_type") or ""
+            bi_fp = data.get("builtin_fingerprint") or "no disponible"
+            rem_fp = data.get("remote_fingerprint") or "no disponible"
+            rem_src = data.get("remote_source") or REPO_URL
+            builtin_lbl = "Sí (coincide)" if data.get("matches_builtin") else "Personalizada / diferente"
+
+            if status == "verified_match":
+                title = "✔ Llave pública oficial verificada"
+                lead = "La llave pública SSH activa coincide exactamente con la llave oficial publicada en el repositorio."
+                msg_type = Gtk.MessageType.INFO
+            elif status == "mismatch":
+                title = "⚠ Discrepancia en llave pública SSH"
+                lead = "ALERTA: La llave pública activa en tu equipo NO coincide con la publicada en el repositorio oficial."
+                msg_type = Gtk.MessageType.ERROR
+            elif status == "remote_key_not_published":
+                title = "Llave local activa (pendiente de publicación remota)"
+                lead = "La llave pública local está activa e integrada en la app, pero la rama remota aún no publicó una llave activa en etc/allowed_signers."
+                msg_type = Gtk.MessageType.WARNING
+            elif status == "offline_local_only":
+                title = "Verificación offline (huella local)"
+                lead = "No se pudo consultar el repositorio remoto (sin conexión). Puedes contrastar manualmente la huella local:"
+                msg_type = Gtk.MessageType.INFO
+            else:
+                title = "Sin llave pública SSH activa"
+                lead = "No se encontró ninguna llave pública SSH activa en el sistema local."
+                msg_type = Gtk.MessageType.WARNING
+
+            body = (
+                f"{lead}\n\n"
+                f"Autor / Principal:  {loc_pr} ({loc_kt})\n"
+                f"Huella local:       {loc_fp}\n"
+                f"Huella integrada:   {bi_fp} ({builtin_lbl})\n"
+                f"Huella repositorio: {rem_fp}\n"
+                f"Fuente oficial:     {rem_src}"
+            )
+            dlg = Gtk.MessageDialog(
+                transient_for=parent_win,
+                flags=0,
+                message_type=msg_type,
+                buttons=Gtk.ButtonsType.OK,
+                text=title,
+            )
+            dlg.format_secondary_text(body)
+            dlg.run()
+            dlg.destroy()
+
+        run_async_command([self.paths.cli_bin, "update", "--verify-key", "--json"], on_done=_done)
+
     def show_about_dialog(self, parent=None):
         parent_win = parent or (self.control_center.window if self.control_center else None)
         info = {
@@ -3324,8 +3399,14 @@ class TrayApplication:
         dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
         commit_short = (info.get("commit") or "unknown")[:12]
         dlg.set_version(f"v{info.get('version', '1.0.0')} ({commit_short})")
+        signer_pr = info.get("official_signer", "ercasteran@gmail.com")
+        signer_fp = info.get(
+            "official_signer_fingerprint",
+            "SHA256:0oCgy6BZDlFENxXA3WXUBJ3Bd42svFrKPJ0OtD0dfk0",
+        )
         dlg.set_comments(
             "Orquestador modular de seguridad antivirus para estaciones de trabajo Linux.\n\n"
+            f"Firma oficial SSH: {signer_pr} ({signer_fp})\n"
             "Motor: ClamAV® (Cisco Talos, GPLv2) | Feeds: Fangfrisch (GPLv3), URLhaus (CC0), Sanesecurity.\n\n"
             + info.get("trademark_notice", "")
         )

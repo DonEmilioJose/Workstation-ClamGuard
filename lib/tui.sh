@@ -276,7 +276,7 @@ cg_tui_main() {
         _cg_tui_pause
         ;;
       13)
-        printf 'Actualización (modo actual: %s) — 1) Comprobar ahora  2) Actualizar ahora (1 paso)  3) Configurar modo (notify/unattended/manual) : ' "${CG_AUTO_UPDATE_MODE:-notify}"
+        printf 'Actualización (modo actual: %s) — 1) Comprobar ahora  2) Actualizar ahora (1 paso)  3) Configurar modo  4) Verificar llave pública : ' "${CG_AUTO_UPDATE_MODE:-notify}"
         IFS= read -r sub || break
         sub="${sub%$'\r'}"
         case "$sub" in
@@ -287,6 +287,9 @@ cg_tui_main() {
             IFS= read -r arg || break
             arg="${arg%$'\r'}"
             [[ -n "$arg" ]] && { cg_cmd_update --mode "$arg" || true; }
+            ;;
+          4|verify|verify-key)
+            cg_cmd_update --verify-key || true
             ;;
           *)       cg_log_warn "Opción de actualización no reconocida." ;;
         esac

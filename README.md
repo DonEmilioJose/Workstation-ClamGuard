@@ -113,7 +113,8 @@ clamguard profile list                   # Perfiles disponibles y cuotas adaptat
 clamguard role list                      # Roles globales de seguridad
 clamguard about                          # Versión instalada, licencia GPL-2.0-or-later, atribuciones y aviso legal
 clamguard about --json                   # Metadatos de versión y compilación en JSON puro
-clamguard update --check                 # Comprueba si existe una versión más nueva en GitHub (sin root)
+clamguard update --check [--cached]      # Comprueba si existe una versión más nueva (caché TTL 6 h, sin root)
+clamguard update --verify-key            # Valida manualmente la llave pública SSH local frente al repositorio oficial
 ```
 
 #### Gestión de Cuarentena Propia vía Polkit Zero-Prompt (`pkexec`)
@@ -199,9 +200,13 @@ sudo clamguard pause resume all
 sudo clamguard whitelist trust-qid <QID>       # Restaura falso positivo y genera /var/lib/clamav/clamguard-local.fp
 sudo clamguard whitelist remove <SHA256>
 
-# Actualización de la suite Workstation-ClamGuard desde el repositorio oficial (Polkit Nivel 3 / root)
-clamguard update --check                 # Consulta si hay actualizaciones disponibles (sin contraseña)
-clamguard update                         # Descarga, valida sintaxis y aplica actualización conservando datos y configuración
+# Actualización de la suite Workstation-ClamGuard desde el repositorio oficial
+# La llave pública SSH oficial (ercasteran@gmail.com | SHA256:0oCgy6BZDlFENxXA3WXUBJ3Bd42svFrKPJ0OtD0dfk0)
+# viene integrada de fábrica en etc/allowed_signers y opera de forma transparente al instalar o actualizar.
+clamguard update --check [--cached]      # Consulta si hay actualizaciones disponibles (sin contraseña, < 1 KiB)
+clamguard update --verify-key            # Contrasta manualmente tu llave pública local con la publicada en GitHub
+clamguard update                         # Descarga, verifica firma SSH y actualiza en 1 paso sin contraseña (Polkit Nivel 1)
+clamguard update --mode notify           # Configura política: notify (default) | unattended | manual (Polkit Nivel 3)
 
 # Actualización manual de firmas oficiales y feeds adicionales
 sudo clamguard signatures update

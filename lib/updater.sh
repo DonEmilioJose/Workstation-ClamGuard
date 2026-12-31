@@ -76,6 +76,8 @@ cg_about_show() {
     printf '  "build_date": "%s",\n' "$(cg_json_escape "$CG_BUILD_DATE_ISO")"
     printf '  "license": "%s",\n' "$(cg_json_escape "$CG_LICENSE_SPDX")"
     printf '  "repo_url": "%s",\n' "$(cg_json_escape "$CG_REPO_URL")"
+    printf '  "official_signer": "%s",\n' "$(cg_json_escape "$CG_OFFICIAL_SIGNER_PRINCIPAL")"
+    printf '  "official_signer_fingerprint": "%s",\n' "$(cg_json_escape "$CG_OFFICIAL_SIGNER_FINGERPRINT")"
     printf '  "trademark_notice": "%s"\n' "$(cg_json_escape "$notice")"
     printf '}\n'
     return 0
@@ -85,6 +87,7 @@ cg_about_show() {
   printf '  Compilación:  %s (%s)\n' "$short_commit" "$CG_BUILD_DATE_ISO"
   printf '  Licencia:     GNU General Public License v2.0 or later (%s)\n' "$CG_LICENSE_SPDX"
   printf '  Repositorio:  %s\n' "$CG_REPO_URL"
+  printf '  Firma SSH:    %s (%s)\n' "$CG_OFFICIAL_SIGNER_PRINCIPAL" "$CG_OFFICIAL_SIGNER_FINGERPRINT"
   printf '\n%s[Créditos y Componentes]%s\n' "${CG_CLR_CYAN}" "${CG_CLR_RESET}"
   printf '  - Motor antivirus: ClamAV® (Cisco Talos, GPLv2)\n'
   printf '  - Feeds externos:  Fangfrisch (Ralf Horstmann, GPLv3), URLhaus (abuse.ch, CC0), Sanesecurity\n'
@@ -175,6 +178,228 @@ cg_update_verify_commit_ssh() {
 
   cg_log_ok "Firma criptográfica SSH del commit remoto verificada contra '${signers_file}'."
   return 0
+}
+
+# ------------------------------------------------------------------------------
+# Verificador manual de llave pública SSH contra el repositorio oficial (ADR-021)
+# ------------------------------------------------------------------------------
+_cg_parse_signers_info() {
+  local filepath="${1:-}"
+  local prefix="${2:-LOC}"
+
+  printf -v "${prefix}_COUNT" '%s' "0"
+  printf -v "${prefix}_PRINCIPAL" '%s' ""
+  printf -v "${prefix}_KEY_TYPE" '%s' ""
+  printf -v "${prefix}_PUBKEY" '%s' ""
+  printf -v "${prefix}_FINGERPRINT" '%s' ""
+  printf -v "${prefix}_CANON" '%s' ""
+
+  [[ -n "$filepath" && -f "$filepath" && ! -L "$filepath" && -r "$filepath" ]] || return 1
+
+  local canon=""
+  canon="$(awk '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^(ssh-|ecdsa-|sk-)/ && (i + 1) <= NF) {
+          print $1 " " $i " " $(i + 1)
+          break
+        }
+      }
+    }
+  ' "$filepath" 2>/dev/null | LC_ALL=C sort -u)"
+
+  [[ -n "$canon" ]] || return 1
+
+  local cnt first_line princ ktype pubkey fp=""
+  cnt="$(printf '%s\n' "$canon" | wc -l | tr -d ' ')"
+  first_line="$(printf '%s\n' "$canon" | head -n1)"
+  read -r princ ktype pubkey <<< "$first_line"
+
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    fp="$(printf '%s %s %s\n' "$ktype" "$pubkey" "$princ" | ssh-keygen -lf - 2>/dev/null | awk '{print $2; exit}' || true)"
+  fi
+
+  printf -v "${prefix}_COUNT" '%s' "$cnt"
+  printf -v "${prefix}_PRINCIPAL" '%s' "$princ"
+  printf -v "${prefix}_KEY_TYPE" '%s' "$ktype"
+  printf -v "${prefix}_PUBKEY" '%s' "$pubkey"
+  printf -v "${prefix}_FINGERPRINT" '%s' "$fp"
+  printf -v "${prefix}_CANON" '%s' "$canon"
+  return 0
+}
+
+_cg_fetch_remote_allowed_signers() {
+  local dest_file="${1:-}"
+  [[ -n "$dest_file" ]] || return 1
+  CG_VERIFY_REMOTE_SOURCE="${CG_REPO_URL}/blob/${CG_REPO_BRANCH}/etc/allowed_signers"
+
+  if [[ -n "${CG_REPO_SIGNERS_URL:-}" ]]; then
+    CG_VERIFY_REMOTE_SOURCE="$CG_REPO_SIGNERS_URL"
+    if [[ -f "$CG_REPO_SIGNERS_URL" ]]; then
+      cp "$CG_REPO_SIGNERS_URL" "$dest_file" 2>/dev/null && return 0
+      return 1
+    fi
+    if command -v curl >/dev/null 2>&1 && curl -fsSL --max-time 5 "$CG_REPO_SIGNERS_URL" -o "$dest_file" 2>/dev/null; then
+      return 0
+    fi
+    if command -v wget >/dev/null 2>&1 && wget -qO "$dest_file" --timeout=5 "$CG_REPO_SIGNERS_URL" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
+
+  local local_repo="${CG_REPO_GIT_URL#file://}"
+  if [[ -d "$local_repo" ]]; then
+    CG_VERIFY_REMOTE_SOURCE="${local_repo} (${CG_REPO_BRANCH}:etc/allowed_signers)"
+    if command -v git >/dev/null 2>&1 \
+       && git -C "$local_repo" show "${CG_REPO_BRANCH}:etc/allowed_signers" > "$dest_file" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
+
+  if [[ "$CG_REPO_GIT_URL" =~ ^https://github\.com/([^/]+/[^/.]+)(\.git)?/?$ ]]; then
+    local gh_slug="${BASH_REMATCH[1]}"
+    local raw_url="https://raw.githubusercontent.com/${gh_slug}/${CG_REPO_BRANCH}/etc/allowed_signers"
+    CG_VERIFY_REMOTE_SOURCE="https://github.com/${gh_slug}/blob/${CG_REPO_BRANCH}/etc/allowed_signers"
+    if command -v curl >/dev/null 2>&1 && curl -fsSL --max-time 5 "$raw_url" -o "$dest_file" 2>/dev/null; then
+      return 0
+    fi
+    if command -v wget >/dev/null 2>&1 && wget -qO "$dest_file" --timeout=5 "$raw_url" 2>/dev/null; then
+      return 0
+    fi
+  fi
+
+  if command -v git >/dev/null 2>&1; then
+    local tmp_git=""
+    tmp_git="$(mktemp -d "${TMPDIR:-/tmp}/cg_verifykey.XXXXXX" 2>/dev/null || true)"
+    if [[ -n "$tmp_git" ]]; then
+      local fetch_ok="false"
+      if command -v timeout >/dev/null 2>&1; then
+        if GIT_TERMINAL_PROMPT=0 timeout 8 git clone --depth 1 --filter=blob:none --no-checkout --single-branch --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "$tmp_git" >/dev/null 2>&1 \
+           && git -C "$tmp_git" show "HEAD:etc/allowed_signers" > "$dest_file" 2>/dev/null; then
+          fetch_ok="true"
+        fi
+      else
+        if GIT_TERMINAL_PROMPT=0 git clone --depth 1 --filter=blob:none --no-checkout --single-branch --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "$tmp_git" >/dev/null 2>&1 \
+           && git -C "$tmp_git" show "HEAD:etc/allowed_signers" > "$dest_file" 2>/dev/null; then
+          fetch_ok="true"
+        fi
+      fi
+      rm -rf "$tmp_git" 2>/dev/null || true
+      [[ "$fetch_ok" == "true" ]] && return 0
+    fi
+  fi
+
+  return 1
+}
+
+cg_update_verify_key() {
+  local json_mode="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) json_mode="true" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'update --verify-key': $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  cg_load_config
+  local local_file=""
+  local_file="$(cg_resolve_allowed_signers_file 2>/dev/null || true)"
+
+  local LOC_COUNT="0" LOC_PRINCIPAL="" LOC_KEY_TYPE="" LOC_PUBKEY="" LOC_FINGERPRINT="" LOC_CANON=""
+  local REM_COUNT="0" REM_PRINCIPAL="" REM_KEY_TYPE="" REM_PUBKEY="" REM_FINGERPRINT="" REM_CANON=""
+  local status="no_local_key" ok_bool="false" matches_remote="false" matches_builtin="false" rc=65
+  CG_VERIFY_REMOTE_SOURCE="${CG_REPO_URL}/blob/${CG_REPO_BRANCH}/etc/allowed_signers"
+
+  if [[ -n "$local_file" ]] && _cg_parse_signers_info "$local_file" LOC; then
+    local builtin_tuple="${CG_OFFICIAL_SIGNER_PRINCIPAL} ${CG_OFFICIAL_SIGNER_KEY_TYPE} ${CG_OFFICIAL_SIGNER_PUBKEY}"
+    if [[ "$LOC_FINGERPRINT" == "$CG_OFFICIAL_SIGNER_FINGERPRINT" && "$LOC_CANON" == *"$builtin_tuple"* ]]; then
+      matches_builtin="true"
+    fi
+
+    local tmp_rem=""
+    tmp_rem="$(mktemp "${TMPDIR:-/tmp}/cg_rem_signers.XXXXXX" 2>/dev/null || true)"
+    if [[ -n "$tmp_rem" ]] && _cg_fetch_remote_allowed_signers "$tmp_rem"; then
+      if _cg_parse_signers_info "$tmp_rem" REM; then
+        if [[ "$LOC_CANON" == "$REM_CANON" && -n "$LOC_FINGERPRINT" && "$LOC_FINGERPRINT" == "$REM_FINGERPRINT" ]]; then
+          status="verified_match"
+          ok_bool="true"
+          matches_remote="true"
+          rc=0
+        else
+          status="mismatch"
+          ok_bool="false"
+          matches_remote="false"
+          rc=65
+        fi
+      else
+        status="remote_key_not_published"
+        ok_bool="false"
+        matches_remote="false"
+        rc=2
+      fi
+    else
+      status="offline_local_only"
+      ok_bool="false"
+      matches_remote="false"
+      rc=2
+    fi
+    [[ -n "$tmp_rem" ]] && rm -f "$tmp_rem" 2>/dev/null || true
+  fi
+
+  if [[ "$json_mode" == "true" ]]; then
+    printf '{\n'
+    printf '  "ok": %s,\n' "$ok_bool"
+    printf '  "status": "%s",\n' "$status"
+    printf '  "matches_remote": %s,\n' "$matches_remote"
+    printf '  "matches_builtin": %s,\n' "$matches_builtin"
+    printf '  "local_file": "%s",\n' "$(cg_json_escape "$local_file")"
+    printf '  "local_principal": "%s",\n' "$(cg_json_escape "$LOC_PRINCIPAL")"
+    printf '  "local_key_type": "%s",\n' "$(cg_json_escape "$LOC_KEY_TYPE")"
+    printf '  "local_fingerprint": "%s",\n' "$(cg_json_escape "$LOC_FINGERPRINT")"
+    printf '  "builtin_principal": "%s",\n' "$(cg_json_escape "$CG_OFFICIAL_SIGNER_PRINCIPAL")"
+    printf '  "builtin_fingerprint": "%s",\n' "$(cg_json_escape "$CG_OFFICIAL_SIGNER_FINGERPRINT")"
+    printf '  "remote_principal": "%s",\n' "$(cg_json_escape "$REM_PRINCIPAL")"
+    printf '  "remote_key_type": "%s",\n' "$(cg_json_escape "$REM_KEY_TYPE")"
+    printf '  "remote_fingerprint": "%s",\n' "$(cg_json_escape "$REM_FINGERPRINT")"
+    printf '  "remote_source": "%s"\n' "$(cg_json_escape "$CG_VERIFY_REMOTE_SOURCE")"
+    printf '}\n'
+    return "$rc"
+  fi
+
+  printf '%s=== Verificación de Llave Pública SSH — %s ===%s\n' "${CG_CLR_BOLD}" "$CG_APP_NAME" "${CG_CLR_RESET}"
+  printf '  Archivo local activo:  %s\n' "${local_file:-ninguno}"
+  printf '  Huella local (SHA256): %s (%s %s)\n' "${LOC_FINGERPRINT:-no disponible}" "${LOC_PRINCIPAL:-n/a}" "${LOC_KEY_TYPE:-}"
+  printf '  Huella integrada app:  %s (%s)\n' "$CG_OFFICIAL_SIGNER_FINGERPRINT" "$CG_OFFICIAL_SIGNER_PRINCIPAL"
+  printf '  Fuente repositorio:    %s\n' "$CG_VERIFY_REMOTE_SOURCE"
+  if [[ -n "$REM_FINGERPRINT" ]]; then
+    printf '  Huella repositorio:    %s (%s %s)\n' "$REM_FINGERPRINT" "${REM_PRINCIPAL:-n/a}" "${REM_KEY_TYPE:-}"
+  fi
+
+  case "$status" in
+    verified_match)
+      cg_log_ok "Llave pública verificada: coincide exactamente con la llave oficial publicada en el repositorio."
+      ;;
+    mismatch)
+      cg_log_error "ALERTA: La llave pública local NO coincide con la llave publicada en el repositorio oficial."
+      ;;
+    remote_key_not_published)
+      cg_log_warn "La llave pública local está activa e integrada, pero la rama remota aún no contiene una llave activa en etc/allowed_signers."
+      ;;
+    offline_local_only)
+      cg_log_warn "No se pudo consultar el repositorio remoto (sin conexión). Se muestra la huella local activa."
+      ;;
+    *)
+      cg_log_error "No se encontró ninguna llave pública SSH activa en el sistema local."
+      ;;
+  esac
+  return "$rc"
 }
 
 # ------------------------------------------------------------------------------

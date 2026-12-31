@@ -482,6 +482,66 @@ GUI_DUMP="$("$TRAY" --dump-state)"
 assert_contains "$GUI_DUMP" '"update_available": true' "clamguard-tray --dump-state detecta update_available=true"
 assert_contains "$GUI_DUMP" '"shield_state": "active"' "Escudo verde (active) permanece intacto aunque haya actualización de app disponible"
 
+# ==============================================================================
+# [8/8] MT-22.6: Llave pública integrada de fábrica y verificador --verify-key
+# ==============================================================================
+printf '\n=== [8/8] MT-22.6: Llave pública integrada y verificador manual --verify-key ===\n'
+
+ABOUT_JSON="$("$CLI" about --json)"
+assert_contains "$ABOUT_JSON" '"official_signer": "ercasteran@gmail.com"' \
+  "about --json expone official_signer integrado de fábrica"
+assert_contains "$ABOUT_JSON" '"official_signer_fingerprint": "SHA256:0oCgy6BZDlFENxXA3WXUBJ3Bd42svFrKPJ0OtD0dfk0"' \
+  "about --json expone la huella SHA256 oficial integrada"
+
+# Alinear REMOTE_REPO etc/allowed_signers con la clave del mantenedor enrolada en sandbox
+(
+  cd "$REMOTE_REPO"
+  printf 'maint@clamguard.test namespaces="git" %s\n' "$(awk '{print $1 " " $2}' "${KEY_DIR}/maint_ed25519.pub")" \
+    > etc/allowed_signers
+  git add etc/allowed_signers
+  git -c gpg.format=ssh -c "user.signingkey=${KEY_DIR}/maint_ed25519" commit -q -S -m "publish maint key"
+)
+
+VK_OK_RC=0
+VK_OK_JSON="$(CG_REPO_GIT_URL="$REMOTE_REPO" "$CLI" update --verify-key --json)" || VK_OK_RC=$?
+assert_eq "0" "$VK_OK_RC" "update --verify-key devuelve rc=0 cuando la llave local coincide con la publicada en el repositorio"
+assert_contains "$VK_OK_JSON" '"status": "verified_match"' "verify-key reporta status=verified_match"
+assert_contains "$VK_OK_JSON" '"matches_remote": true' "verify-key reporta matches_remote=true"
+assert_contains "$VK_OK_JSON" '"local_fingerprint": "SHA256:' "verify-key calcula la huella SHA256 real con ssh-keygen"
+
+# Simular llave distinta publicada en el repositorio remoto -> mismatch (rc=65)
+(
+  cd "$REMOTE_REPO"
+  printf 'other@clamguard.test namespaces="git" %s\n' "$(awk '{print $1 " " $2}' "${KEY_DIR}/attacker_ed25519.pub")" \
+    > etc/allowed_signers
+  git add etc/allowed_signers
+  git commit -q -m "publish different key"
+)
+VK_BAD_RC=0
+VK_BAD_JSON="$(CG_REPO_GIT_URL="$REMOTE_REPO" "$CLI" update --verify-key --json)" || VK_BAD_RC=$?
+assert_eq "65" "$VK_BAD_RC" "update --verify-key devuelve rc=65 cuando la llave local difiere de la remota"
+assert_contains "$VK_BAD_JSON" '"status": "mismatch"' "verify-key reporta status=mismatch ante discrepancia"
+assert_contains "$VK_BAD_JSON" '"matches_remote": false' "verify-key reporta matches_remote=false"
+
+# Simular repositorio remoto cuya rama aún no tiene llave activa publicada -> rc=2
+(
+  cd "$REMOTE_REPO"
+  printf '# sin llaves activas todavia\n' > etc/allowed_signers
+  git add etc/allowed_signers
+  git commit -q -m "empty remote allowed_signers"
+)
+VK_NP_RC=0
+VK_NP_JSON="$(CG_REPO_GIT_URL="$REMOTE_REPO" "$CLI" update --verify-key --json)" || VK_NP_RC=$?
+assert_eq "2" "$VK_NP_RC" "update --verify-key devuelve rc=2 si la rama remota aún no publicó clave activa"
+assert_contains "$VK_NP_JSON" '"status": "remote_key_not_published"' "verify-key reporta remote_key_not_published"
+
+# Simular modo offline -> rc=2 mostrando huella local
+VK_OFF_RC=0
+VK_OFF_JSON="$(CG_REPO_GIT_URL="/nonexistent/offline_repo" "$CLI" update --verify-key --json)" || VK_OFF_RC=$?
+assert_eq "2" "$VK_OFF_RC" "update --verify-key devuelve rc=2 en modo offline"
+assert_contains "$VK_OFF_JSON" '"status": "offline_local_only"' "verify-key reporta offline_local_only sin red"
+assert_contains "$VK_OFF_JSON" '"local_fingerprint": "SHA256:' "verify-key muestra igualmente la huella local offline"
+
 printf '\n==============================================================================\n'
 printf 'Resumen Fase 22 (Auto-Update Firmado Zero-Prompt & Legacy): PASS=%d | FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
 printf '==============================================================================\n'
