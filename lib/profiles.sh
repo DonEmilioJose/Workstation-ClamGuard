@@ -112,6 +112,37 @@ cg_compute_adaptive_quotas() {
 # ------------------------------------------------------------------------------
 # Inicialización de configuración y localización de plantillas de rol
 # ------------------------------------------------------------------------------
+cg_merge_missing_config_keys() {
+  cg_init_paths
+  [[ -f "$CG_CONFIG_FILE" && ! -L "$CG_CONFIG_FILE" ]] || return 0
+
+  local repo_root tpl=""
+  repo_root="$(cg_repo_root)"
+  if [[ -r "${repo_root}/etc/config.conf" ]]; then
+    tpl="${repo_root}/etc/config.conf"
+  elif [[ -r "${CG_INSTALL_SHARE_DIR}/etc/config.conf" ]]; then
+    tpl="${CG_INSTALL_SHARE_DIR}/etc/config.conf"
+  else
+    return 0
+  fi
+
+  local line trimmed key added=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    [[ "$trimmed" =~ ^(CG_[A-Z0-9_]+)= ]] || continue
+    key="${BASH_REMATCH[1]}"
+    if ! grep -Eq "^[[:space:]]*${key}=" "$CG_CONFIG_FILE" 2>/dev/null; then
+      if (( added == 0 )); then
+        printf '\n# --- Claves añadidas automáticamente por actualización Upgrade-Safe ---\n' >> "$CG_CONFIG_FILE"
+      fi
+      printf '%s\n' "$trimmed" >> "$CG_CONFIG_FILE"
+      added=$(( added + 1 ))
+    fi
+  done < "$tpl"
+  return 0
+}
+
 cg_ensure_config_initialized() {
   cg_init_paths
   mkdir -p "$CG_ETC_DIR" "$CG_ROLES_DIR" "$CG_PLUGINS_DIR"
@@ -127,6 +158,8 @@ cg_ensure_config_initialized() {
       touch "$CG_CONFIG_FILE"
       chmod 0644 "$CG_CONFIG_FILE"
     fi
+  else
+    cg_merge_missing_config_keys
   fi
 }
 

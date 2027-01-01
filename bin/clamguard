@@ -78,8 +78,8 @@ Uso:
   clamguard <subcomando> [opciones]
 
 Subcomandos disponibles:
-  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--yes] [--skip-apt-if-present]
-      Instala la suite completa ClamAV + fangfrisch y gobierna demonios según perfil (--skip-apt-if-present omite APT si ya están instalados).
+  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--reset-defaults] [--yes] [--skip-apt-if-present]
+      Instala o actualiza la suite preservando configuración existente (--reset-defaults respalda en .bak y restaura valores de fábrica; --skip-apt-if-present omite APT si ya están instalados).
 
   uninstall [--purge-config] [--purge-quarantine]
       Detiene y elimina servicios, timers y binarios instalados (preserva config/cuarentena salvo flags).

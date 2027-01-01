@@ -332,6 +332,8 @@ cg_pkg_configure_udev_and_desktop() {
 # ------------------------------------------------------------------------------
 cg_pkg_configure_fangfrisch() {
   local feeds_csv="${1:-urlhaus}"
+  local force_reset="false"
+  [[ "${2:-}" == "--force-reset" ]] && force_reset="true"
   local urlhaus_enabled="no"
   local sanesecurity_enabled="no"
 
@@ -342,23 +344,54 @@ cg_pkg_configure_fangfrisch() {
     *,sanesecurity,*) sanesecurity_enabled="yes" ;;
   esac
 
-  local repo_root tpl
-  repo_root="$(cg_repo_root)"
-  if [[ -r "${CG_INSTALL_SHARE_DIR}/etc/fangfrisch/fangfrisch.conf.tpl" ]]; then
-    tpl="${CG_INSTALL_SHARE_DIR}/etc/fangfrisch/fangfrisch.conf.tpl"
-  elif [[ -r "${repo_root}/etc/fangfrisch/fangfrisch.conf.tpl" ]]; then
-    tpl="${repo_root}/etc/fangfrisch/fangfrisch.conf.tpl"
-  else
-    cg_log_warn "Plantilla fangfrisch.conf.tpl no encontrada; se omite renderizado."
-    return 0
-  fi
-
   mkdir -p "$CG_FANGFRISCH_DIR" "$CG_VAR_FANGFRISCH_DIR"
-  sed \
-    -e "s/{{URLHAUS_ENABLED}}/${urlhaus_enabled}/g" \
-    -e "s/{{SANESECURITY_ENABLED}}/${sanesecurity_enabled}/g" \
-    "$tpl" > "$CG_FANGFRISCH_CONF"
-  chmod 0640 "$CG_FANGFRISCH_CONF"
+
+  if [[ "$force_reset" != "true" && -f "$CG_FANGFRISCH_CONF" && ! -L "$CG_FANGFRISCH_CONF" ]]; then
+    local tmp_ff=""
+    tmp_ff="$(mktemp "${CG_FANGFRISCH_DIR}/.fangfrisch.XXXXXX" 2>/dev/null)" || return 1
+    awk -v u_val="$urlhaus_enabled" -v s_val="$sanesecurity_enabled" '
+      BEGIN { sec = ""; u_done = 0; s_done = 0 }
+      /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+        if (sec == "urlhaus" && !u_done) { print "enabled = " u_val; u_done = 1 }
+        if (sec == "sanesecurity" && !s_done) { print "enabled = " s_val; s_done = 1 }
+        line = $0
+        sub(/^[[:space:]]*\[/, "", line)
+        sub(/\][[:space:]]*$/, "", line)
+        sec = tolower(line)
+        print $0
+        next
+      }
+      (sec == "urlhaus" || sec == "sanesecurity") && /^[[:space:]]*enabled[[:space:]]*=/ {
+        if (sec == "urlhaus") { print "enabled = " u_val; u_done = 1 }
+        else { print "enabled = " s_val; s_done = 1 }
+        next
+      }
+      { print }
+      END {
+        if (sec == "urlhaus" && !u_done) { print "enabled = " u_val }
+        if (sec == "sanesecurity" && !s_done) { print "enabled = " s_val }
+      }
+    ' "$CG_FANGFRISCH_CONF" > "$tmp_ff"
+    chmod 0640 "$tmp_ff"
+    mv -f "$tmp_ff" "$CG_FANGFRISCH_CONF"
+  else
+    local repo_root tpl
+    repo_root="$(cg_repo_root)"
+    if [[ -r "${CG_INSTALL_SHARE_DIR}/etc/fangfrisch/fangfrisch.conf.tpl" ]]; then
+      tpl="${CG_INSTALL_SHARE_DIR}/etc/fangfrisch/fangfrisch.conf.tpl"
+    elif [[ -r "${repo_root}/etc/fangfrisch/fangfrisch.conf.tpl" ]]; then
+      tpl="${repo_root}/etc/fangfrisch/fangfrisch.conf.tpl"
+    else
+      cg_log_warn "Plantilla fangfrisch.conf.tpl no encontrada; se omite renderizado."
+      return 0
+    fi
+
+    sed \
+      -e "s/{{URLHAUS_ENABLED}}/${urlhaus_enabled}/g" \
+      -e "s/{{SANESECURITY_ENABLED}}/${sanesecurity_enabled}/g" \
+      "$tpl" > "$CG_FANGFRISCH_CONF"
+    chmod 0640 "$CG_FANGFRISCH_CONF"
+  fi
 
   if command -v fangfrisch >/dev/null 2>&1 && [[ ! -f "${CG_VAR_FANGFRISCH_DIR}/db.sqlite" ]]; then
     fangfrisch --conf "$CG_FANGFRISCH_CONF" initdb >/dev/null 2>&1 || true
@@ -847,8 +880,11 @@ _cg_pkg_cleanup_legacy_runtime() {
 }
 
 cg_pkg_install() {
-  local req_profile="auto"
-  local req_role="office"
+  local req_profile=""
+  local req_role=""
+  local explicit_profile="false"
+  local explicit_role="false"
+  local reset_defaults="false"
   local assume_yes="false"
   local skip_apt_if_present="false"
 
@@ -857,16 +893,23 @@ cg_pkg_install() {
       --profile)
         shift
         req_profile="${1:-}"
+        explicit_profile="true"
         ;;
       --profile=*)
         req_profile="${1#*=}"
+        explicit_profile="true"
         ;;
       --role)
         shift
         req_role="${1:-}"
+        explicit_role="true"
         ;;
       --role=*)
         req_role="${1#*=}"
+        explicit_role="true"
+        ;;
+      --reset-defaults)
+        reset_defaults="true"
         ;;
       --yes|-y)
         assume_yes="true"
@@ -882,28 +925,66 @@ cg_pkg_install() {
     shift
   done
 
-  case "$req_profile" in
-    ligero|realtime|auto) ;;
-    *)
-      cg_log_error "Valor inválido para --profile: '${req_profile}'. Usa ligero | realtime | auto."
-      return 1
-      ;;
-  esac
+  if [[ -n "$req_profile" ]]; then
+    case "$req_profile" in
+      ligero|realtime|auto) ;;
+      *)
+        cg_log_error "Valor inválido para --profile: '${req_profile}'. Usa ligero | realtime | auto."
+        return 1
+        ;;
+    esac
+  fi
 
-  case "$req_role" in
-    dev|office|strict) ;;
-    *)
-      cg_log_error "Valor inválido para --role: '${req_role}'. Usa dev | office | strict."
-      return 1
-      ;;
-  esac
+  if [[ -n "$req_role" ]]; then
+    case "$req_role" in
+      dev|office|strict) ;;
+      *)
+        cg_log_error "Valor inválido para --role: '${req_role}'. Usa dev | office | strict."
+        return 1
+        ;;
+    esac
+  fi
 
   cg_require_root "install" || return 1
   trap '' PIPE
   _cg_pkg_cleanup_legacy_runtime || return $?
 
+  local had_existing_config="false"
+  if [[ -f "$CG_CONFIG_FILE" && ! -L "$CG_CONFIG_FILE" ]]; then
+    had_existing_config="true"
+  fi
+
+  if [[ "$reset_defaults" == "true" ]]; then
+    if [[ -f "$CG_CONFIG_FILE" && ! -L "$CG_CONFIG_FILE" ]]; then
+      cp -p "$CG_CONFIG_FILE" "${CG_CONFIG_FILE}.bak"
+      rm -f "$CG_CONFIG_FILE"
+      cg_log_info "Respaldo creado antes de restaurar valores de fábrica: ${CG_CONFIG_FILE}.bak"
+    fi
+    if [[ -f "$CG_FANGFRISCH_CONF" && ! -L "$CG_FANGFRISCH_CONF" ]]; then
+      cp -p "$CG_FANGFRISCH_CONF" "${CG_FANGFRISCH_CONF}.bak"
+      cg_log_info "Respaldo creado antes de restaurar Fangfrisch: ${CG_FANGFRISCH_CONF}.bak"
+    fi
+    had_existing_config="false"
+  fi
+
   cg_load_config
   cg_detect_hardware
+
+  if [[ "$explicit_profile" != "true" ]]; then
+    if [[ "$had_existing_config" == "true" ]]; then
+      req_profile="${CG_ACTIVE_PROFILE:-auto}"
+    else
+      req_profile="auto"
+    fi
+  fi
+
+  if [[ "$explicit_role" != "true" ]]; then
+    if [[ "$had_existing_config" == "true" ]]; then
+      req_role="${CG_ACTIVE_ROLE:-office}"
+    else
+      req_role="office"
+    fi
+  fi
 
   local resolved_profile="$req_profile"
   if [[ "$req_profile" == "auto" ]]; then
@@ -989,15 +1070,42 @@ cg_pkg_install() {
   fi
 
   if [[ -d "${repo_root}/etc/roles" ]]; then
+    local share_role etc_role old_share_sha new_tpl_sha cur_etc_sha
     for f in "${repo_root}/etc/roles"/*.conf; do
       [[ -f "$f" ]] || continue
       base="$(basename "$f")"
-      if [[ "$f" != "${CG_INSTALL_SHARE_DIR}/etc/roles/${base}" ]]; then
-        cp "$f" "${CG_INSTALL_SHARE_DIR}/etc/roles/${base}"
+      share_role="${CG_INSTALL_SHARE_DIR}/etc/roles/${base}"
+      etc_role="${CG_ROLES_DIR}/${base}"
+      old_share_sha=""
+      [[ -f "$share_role" && ! -L "$share_role" ]] && old_share_sha="$(sha256sum -- "$share_role" 2>/dev/null | awk '{print $1}' || true)"
+      new_tpl_sha="$(sha256sum -- "$f" 2>/dev/null | awk '{print $1}' || true)"
+
+      if [[ "$f" != "$share_role" ]]; then
+        cp "$f" "$share_role"
+        chmod 0644 "$share_role"
       fi
-      if [[ "$f" != "${CG_ROLES_DIR}/${base}" ]]; then
-        cp "$f" "${CG_ROLES_DIR}/${base}"
-        chmod 0644 "${CG_ROLES_DIR}/${base}"
+
+      if [[ "$f" != "$etc_role" ]]; then
+        if [[ ! -f "$etc_role" ]]; then
+          cp "$f" "$etc_role"
+          chmod 0644 "$etc_role"
+        elif [[ "$reset_defaults" == "true" ]]; then
+          cur_etc_sha="$(sha256sum -- "$etc_role" 2>/dev/null | awk '{print $1}' || true)"
+          if [[ -n "$cur_etc_sha" && "$cur_etc_sha" != "$new_tpl_sha" && ( -z "$old_share_sha" || "$cur_etc_sha" != "$old_share_sha" ) ]]; then
+            cp -p "$etc_role" "${etc_role}.bak"
+            cg_log_info "Respaldo de plantilla de rol personalizada: ${etc_role}.bak"
+          fi
+          cp "$f" "$etc_role"
+          chmod 0644 "$etc_role"
+        else
+          cur_etc_sha="$(sha256sum -- "$etc_role" 2>/dev/null | awk '{print $1}' || true)"
+          if [[ -n "$old_share_sha" && "$cur_etc_sha" == "$old_share_sha" ]]; then
+            cp "$f" "$etc_role"
+            chmod 0644 "$etc_role"
+          elif [[ "$cur_etc_sha" != "$new_tpl_sha" ]]; then
+            cg_log_info "Plantilla de rol personalizada conservada: ${etc_role}"
+          fi
+        fi
       fi
     done
   fi
@@ -1220,14 +1328,36 @@ EOF
   chmod 0644 "$CG_BUILD_INFO_FILE"
 
   cg_ensure_config_initialized
+  cg_load_config
+  cg_compute_adaptive_quotas "$resolved_profile"
   cg_exclusions_init
-  cg_role_apply "$req_role"
+
+  if declare -F cg_whitelist_init >/dev/null 2>&1; then
+    cg_whitelist_init
+    if [[ -f "$CG_WHITELIST_FILE" ]] && declare -F _cg_whitelist_sync_fp_unlocked >/dev/null 2>&1; then
+      _cg_whitelist_sync_fp_unlocked >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if [[ "$had_existing_config" != "true" || "$explicit_role" == "true" ]]; then
+    cg_role_apply "$req_role"
+  else
+    cg_log_info "Rol '${req_role}' y parámetros personalizados en ${CG_CONFIG_FILE} conservados."
+  fi
+
   cg_pkg_configure_systemd_units
   cg_pkg_configure_udev_and_desktop
   cg_realtime_sync_clamd_config --no-reload
 
   systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ "$reset_defaults" == "true" ]]; then
+    cg_pkg_configure_fangfrisch "$CG_EFF_FANGFRISCH_FEEDS" --force-reset
+  fi
   cg_profile_apply "$resolved_profile"
+  if [[ "$req_profile" == "auto" && "$had_existing_config" == "true" && "$explicit_profile" != "true" ]]; then
+    cg_set_config_key "$CG_CONFIG_FILE" "CG_ACTIVE_PROFILE" "auto"
+    CG_ACTIVE_PROFILE="auto"
+  fi
 
   if declare -F cg_pause_is_active >/dev/null 2>&1 && cg_pause_is_active "scheduled"; then
     cg_log_info "Pausa programada activa: se mantienen detenidos los timers de escaneo."

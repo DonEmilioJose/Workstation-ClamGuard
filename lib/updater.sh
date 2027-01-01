@@ -204,40 +204,19 @@ _cg_http_fetch_url() {
   return 1
 }
 
-_cg_update_fetch_remote_release_info() {
-  local max_sec="${1:-4}"
-  [[ "$max_sec" =~ ^[0-9]+$ ]] || max_sec=4
+_cg_parse_release_info_file() {
+  local filepath="${1:-}"
+  local prefix="${2:-_R}"
 
-  local base_url tmp_rel fetched="false" default_ch="release" tree_raw_base=""
-  base_url="$(_cg_updater_release_base_url)"
-  tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null)" || return 1
+  printf -v "${prefix}_VERSION" '%s' ""
+  printf -v "${prefix}_TAG" '%s' ""
+  printf -v "${prefix}_TREE_ID" '%s' ""
+  printf -v "${prefix}_COMMIT" '%s' ""
+  printf -v "${prefix}_CHANNEL" '%s' ""
+  printf -v "${prefix}_DATE_ISO" '%s' ""
+  printf -v "${prefix}_TARBALL" '%s' "workstation-clamguard.tar.gz"
 
-  CG_REMOTE_REL_VERSION=""
-  CG_REMOTE_REL_TAG=""
-  CG_REMOTE_REL_COMMIT=""
-  CG_REMOTE_REL_TREE_ID=""
-  CG_REMOTE_REL_CHANNEL=""
-  CG_REMOTE_REL_DATE_ISO=""
-  CG_REMOTE_REL_TARBALL="workstation-clamguard.tar.gz"
-
-  if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
-    if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" "$max_sec"; then
-      fetched="true"
-      default_ch="release"
-    fi
-  fi
-
-  if [[ "$fetched" != "true" ]] && tree_raw_base="$(_cg_updater_tree_raw_base_url 2>/dev/null)"; then
-    if _cg_http_fetch_url "${tree_raw_base}/etc/RELEASE_INFO" "$tmp_rel" "$max_sec"; then
-      fetched="true"
-      default_ch="tree"
-    fi
-  fi
-
-  if [[ "$fetched" != "true" ]]; then
-    rm -f "$tmp_rel" 2>/dev/null || true
-    return 1
-  fi
+  [[ -n "$filepath" && -f "$filepath" && ! -L "$filepath" && -r "$filepath" ]] || return 1
 
   local line key val
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -249,23 +228,103 @@ _cg_update_fetch_remote_release_info() {
       val="${val:1:${#val}-2}"
     fi
     case "$key" in
-      CG_REL_VERSION)  CG_REMOTE_REL_VERSION="$val" ;;
-      CG_REL_TAG)      CG_REMOTE_REL_TAG="$val" ;;
-      CG_REL_TREE_ID)  CG_REMOTE_REL_TREE_ID="$val" ;;
-      CG_REL_COMMIT)   CG_REMOTE_REL_COMMIT="$val" ;;
-      CG_REL_CHANNEL)  CG_REMOTE_REL_CHANNEL="$val" ;;
-      CG_REL_DATE_ISO) CG_REMOTE_REL_DATE_ISO="$val" ;;
-      CG_REL_TARBALL)  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+$ ]] && CG_REMOTE_REL_TARBALL="$val" ;;
+      CG_REL_VERSION)  printf -v "${prefix}_VERSION" '%s' "$val" ;;
+      CG_REL_TAG)      printf -v "${prefix}_TAG" '%s' "$val" ;;
+      CG_REL_TREE_ID)  printf -v "${prefix}_TREE_ID" '%s' "$val" ;;
+      CG_REL_COMMIT)   printf -v "${prefix}_COMMIT" '%s' "$val" ;;
+      CG_REL_CHANNEL)  printf -v "${prefix}_CHANNEL" '%s' "$val" ;;
+      CG_REL_DATE_ISO) printf -v "${prefix}_DATE_ISO" '%s' "$val" ;;
+      CG_REL_TARBALL)  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+$ ]] && printf -v "${prefix}_TARBALL" '%s' "$val" ;;
     esac
-  done < "$tmp_rel"
-  rm -f "$tmp_rel" 2>/dev/null || true
+  done < "$filepath"
 
-  if [[ -z "$CG_REMOTE_REL_COMMIT" && "$CG_REMOTE_REL_TREE_ID" =~ ^[0-9a-f]{40}$ ]]; then
-    CG_REMOTE_REL_COMMIT="$CG_REMOTE_REL_TREE_ID"
+  local _cur_commit="" _cur_tid=""
+  eval "_cur_commit=\"\${${prefix}_COMMIT:-}\""
+  eval "_cur_tid=\"\${${prefix}_TREE_ID:-}\""
+  if [[ -z "$_cur_commit" && "$_cur_tid" =~ ^[0-9a-f]{40}$ ]]; then
+    _cur_commit="$_cur_tid"
+    printf -v "${prefix}_COMMIT" '%s' "$_cur_commit"
   fi
-  [[ -n "$CG_REMOTE_REL_CHANNEL" ]] || CG_REMOTE_REL_CHANNEL="$default_ch"
+  [[ "$_cur_commit" =~ ^[0-9a-f]{40}$ ]] || return 1
+  return 0
+}
 
-  [[ "$CG_REMOTE_REL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || return 1
+_cg_update_fetch_remote_release_info() {
+  local max_sec="${1:-4}"
+  [[ "$max_sec" =~ ^[0-9]+$ ]] || max_sec=4
+
+  local base_url tree_raw_base="" tmp_rel="" tmp_tree=""
+  local rel_ok="false" tree_ok="false" winner=""
+  base_url="$(_cg_updater_release_base_url)"
+
+  CG_REMOTE_REL_VERSION=""
+  CG_REMOTE_REL_TAG=""
+  CG_REMOTE_REL_COMMIT=""
+  CG_REMOTE_REL_TREE_ID=""
+  CG_REMOTE_REL_CHANNEL=""
+  CG_REMOTE_REL_DATE_ISO=""
+  CG_REMOTE_REL_TARBALL="workstation-clamguard.tar.gz"
+  CG_REMOTE_REL_SELECTED_CHANNEL=""
+
+  local _REL_VERSION="" _REL_TAG="" _REL_TREE_ID="" _REL_COMMIT="" _REL_CHANNEL="" _REL_DATE_ISO="" _REL_TARBALL=""
+  local _TREE_VERSION="" _TREE_TAG="" _TREE_TREE_ID="" _TREE_COMMIT="" _TREE_CHANNEL="" _TREE_DATE_ISO="" _TREE_TARBALL=""
+
+  if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
+    tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null || true)"
+    if [[ -n "$tmp_rel" ]]; then
+      if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" "$max_sec" \
+         && _cg_parse_release_info_file "$tmp_rel" _REL; then
+        rel_ok="true"
+      fi
+      rm -f "$tmp_rel" 2>/dev/null || true
+    fi
+  fi
+
+  if tree_raw_base="$(_cg_updater_tree_raw_base_url 2>/dev/null)"; then
+    tmp_tree="$(mktemp "${TMPDIR:-/tmp}/cg_treeinfo.XXXXXX" 2>/dev/null || true)"
+    if [[ -n "$tmp_tree" ]]; then
+      if _cg_http_fetch_url "${tree_raw_base}/etc/RELEASE_INFO" "$tmp_tree" "$max_sec" \
+         && _cg_parse_release_info_file "$tmp_tree" _TREE; then
+        tree_ok="true"
+      fi
+      rm -f "$tmp_tree" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$rel_ok" == "true" && "$tree_ok" == "true" ]]; then
+    if [[ -n "$_REL_TREE_ID" && "$_REL_TREE_ID" == "$_TREE_TREE_ID" ]]; then
+      winner="release"
+    elif [[ -n "$_TREE_DATE_ISO" && -n "$_REL_DATE_ISO" && "$_TREE_DATE_ISO" > "$_REL_DATE_ISO" ]]; then
+      winner="tree"
+    else
+      winner="release"
+    fi
+  elif [[ "$rel_ok" == "true" ]]; then
+    winner="release"
+  elif [[ "$tree_ok" == "true" ]]; then
+    winner="tree"
+  else
+    return 1
+  fi
+
+  CG_REMOTE_REL_SELECTED_CHANNEL="$winner"
+  if [[ "$winner" == "release" ]]; then
+    CG_REMOTE_REL_VERSION="$_REL_VERSION"
+    CG_REMOTE_REL_TAG="$_REL_TAG"
+    CG_REMOTE_REL_TREE_ID="$_REL_TREE_ID"
+    CG_REMOTE_REL_COMMIT="$_REL_COMMIT"
+    CG_REMOTE_REL_CHANNEL="${_REL_CHANNEL:-release}"
+    CG_REMOTE_REL_DATE_ISO="$_REL_DATE_ISO"
+    CG_REMOTE_REL_TARBALL="${_REL_TARBALL:-workstation-clamguard.tar.gz}"
+  else
+    CG_REMOTE_REL_VERSION="$_TREE_VERSION"
+    CG_REMOTE_REL_TAG="$_TREE_TAG"
+    CG_REMOTE_REL_TREE_ID="$_TREE_TREE_ID"
+    CG_REMOTE_REL_COMMIT="$_TREE_COMMIT"
+    CG_REMOTE_REL_CHANNEL="${_TREE_CHANNEL:-tree}"
+    CG_REMOTE_REL_DATE_ISO="$_TREE_DATE_ISO"
+    CG_REMOTE_REL_TARBALL="${_TREE_TARBALL:-workstation-clamguard.tar.gz}"
+  fi
   return 0
 }
 
@@ -1479,20 +1538,27 @@ cg_update_apply() {
   local applied_channel="git"
   if [[ "$use_release_ch" == "true" ]]; then
     local base_url dl_dir tar_name="workstation-clamguard.tar.gz"
-    local rel_fetched="false" tree_arch_url=""
+    local selected_ch="" tree_arch_url=""
     base_url="$(_cg_updater_release_base_url)"
     dl_dir="${stage_dir}/dl"
     mkdir -p "$dl_dir"
 
     [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando paquete HTTPS…"
 
-    if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
-      if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "${dl_dir}/RELEASE_INFO" 15; then
-        rel_fetched="true"
-      fi
+    if _cg_update_fetch_remote_release_info 15; then
+      selected_ch="${CG_REMOTE_REL_SELECTED_CHANNEL:-release}"
+    elif [[ -n "${CG_TREE_ARCHIVE_URL:-}" ]]; then
+      selected_ch="tree"
     fi
 
-    if [[ "$rel_fetched" == "true" ]]; then
+    if [[ "$selected_ch" == "release" ]]; then
+      if ! _cg_http_fetch_url "${base_url}/RELEASE_INFO" "${dl_dir}/RELEASE_INFO" 15; then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        cg_log_error "No se pudo descargar RELEASE_INFO desde ${base_url}."
+        return 1
+      fi
       applied_channel="release"
       cg_log_step "Descargando paquete de lanzamiento HTTPS desde ${base_url} (sin git)..."
 
@@ -1562,7 +1628,7 @@ cg_update_apply() {
           mv "$extract_dir" "${stage_dir}/repo"
         fi
       fi
-    elif tree_arch_url="$(_cg_updater_tree_archive_url 2>/dev/null)"; then
+    elif [[ "$selected_ch" == "tree" ]] && tree_arch_url="$(_cg_updater_tree_archive_url 2>/dev/null)"; then
       applied_channel="tree"
       cg_log_step "Descargando árbol firmado HTTPS desde ${tree_arch_url} (sin git)..."
 
@@ -1678,7 +1744,11 @@ cg_update_apply() {
 
   local cur_profile="${CG_ACTIVE_PROFILE:-auto}"
   local cur_role="${CG_ACTIVE_ROLE:-office}"
-  local -a install_args=(--profile "$cur_profile" --role "$cur_role" --yes)
+  local -a install_args=(--yes)
+  if [[ -f "${stage_dir}/repo/lib/pkg_manager.sh" ]] \
+     && ! grep -Fq -- '--reset-defaults' "${stage_dir}/repo/lib/pkg_manager.sh" 2>/dev/null; then
+    install_args=(--profile "$cur_profile" --role "$cur_role" --yes)
+  fi
   if [[ -f "${stage_dir}/repo/lib/pkg_manager.sh" ]] \
      && grep -Fq -- '--skip-apt-if-present' "${stage_dir}/repo/lib/pkg_manager.sh" 2>/dev/null; then
     install_args+=(--skip-apt-if-present)
