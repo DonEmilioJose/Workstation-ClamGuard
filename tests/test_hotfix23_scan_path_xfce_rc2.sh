@@ -101,6 +101,7 @@ mkdir -p \
 
 printf 'MemTotal:       8192000 kB\nMemAvailable:   4096000 kB\n' > "${SANDBOX}/proc/meminfo"
 cp "${REPO_ROOT}/etc/config.conf" "${SANDBOX}/etc/clamguard/config.conf"
+printf '\nCG_EPHEMERAL_CLAMD_ENABLED="false"\n' >> "${SANDBOX}/etc/clamguard/config.conf"
 cp "${REPO_ROOT}/etc/roles/"*.conf "${SANDBOX}/etc/clamguard/roles/"
 
 # Mock cgroup con session-*.scope para que cg_exec_elevated use pkexec
@@ -113,6 +114,24 @@ cat > "${MOCK_BIN}/notify-send" <<'EOF'
 exit 0
 EOF
 chmod +x "${MOCK_BIN}/notify-send"
+
+# Mock systemctl para aislar el sandbox del estado real de clamav-daemon en el host
+cat > "${MOCK_BIN}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" ]]; then
+  printf 'inactive\n'
+  exit 3
+fi
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/systemctl"
+
+# Mock clamdscan para evitar contacto con /run/clamav/clamd.ctl real del host
+cat > "${MOCK_BIN}/clamdscan" <<'EOF'
+#!/usr/bin/env bash
+exit 2
+EOF
+chmod +x "${MOCK_BIN}/clamdscan"
 
 # Mock pkexec registrador
 PKEXEC_LOG="${SANDBOX}/pkexec_calls.log"

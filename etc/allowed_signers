@@ -12,5 +12,6 @@
 # Mientras no exista al menos una clave pública activa en este archivo,
 # 'clamguard update' operará en modo fail-closed (rc=65) y requerirá confirmación
 # explícita del administrador mediante 'clamguard update --allow-unsigned'.
-
+#
 ercasteran@gmail.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC62UFzftpHFy/kHVi2xm4R+w4IUXNpp+TwTA+9jMIHM
+ercasteran@gmail.com namespaces="clamguard-release@workstation-clamguard,clamguard-tree@workstation-clamguard" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC62UFzftpHFy/kHVi2xm4R+w4IUXNpp+TwTA+9jMIHM

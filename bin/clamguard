@@ -129,6 +129,9 @@ Subcomandos disponibles:
   release-pack [--version X.Y.Z] [--tag vX.Y.Z] [--out-dir DIR] [--sign-key PATH]
       (Desarrollador) Empaqueta y firma con OpenSSH (-Y sign) los artefactos para GitHub Releases (.tar.gz, RELEASE_INFO, SHA256SUMS, SHA256SUMS.sshsig).
 
+  sign-tree [--version X.Y.Z] [--sign-key PATH] [--repo-dir DIR] [--install-hook]
+      (Desarrollador) Genera y firma con OpenSSH (-Y sign) etc/MANIFEST.sha256, etc/MANIFEST.sha256.sshsig y etc/RELEASE_INFO para actualizaciones HTTPS de rama sin git.
+
   ephemeral-clamd <ensure|touch|watchdog|stop|status [--json]>
       Gestiona el worker clamd efímero bajo demanda del Perfil Ligero (caché RAM 10 min con liberación automática 0 MB).
 
@@ -1340,6 +1343,9 @@ main() {
       ;;
     release-pack)
       cg_release_pack "$@"
+      ;;
+    sign-tree)
+      cg_sign_tree "$@"
       ;;
     ephemeral-clamd)
       local _eph_sub="${1:-status}"

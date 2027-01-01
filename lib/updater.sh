@@ -20,6 +20,7 @@ cg_read_build_info() {
   cg_init_paths
   CG_BUILD_VERSION="${CG_VERSION}"
   CG_BUILD_COMMIT="unknown"
+  CG_BUILD_TREE_ID=""
   CG_BUILD_DATE_ISO="unknown"
 
   if [[ -r "$CG_BUILD_INFO_FILE" && ! -L "$CG_BUILD_INFO_FILE" ]]; then
@@ -35,20 +36,35 @@ cg_read_build_info() {
       case "$key" in
         CG_BUILD_VERSION)  [[ -n "$val" ]] && CG_BUILD_VERSION="$val" ;;
         CG_BUILD_COMMIT)   [[ -n "$val" ]] && CG_BUILD_COMMIT="$val" ;;
+        CG_BUILD_TREE_ID)  [[ -n "$val" ]] && CG_BUILD_TREE_ID="$val" ;;
         CG_BUILD_DATE_ISO) [[ -n "$val" ]] && CG_BUILD_DATE_ISO="$val" ;;
       esac
     done < "$CG_BUILD_INFO_FILE"
   fi
 
+  local rroot=""
+  rroot="$(cg_repo_root)"
+  if [[ -z "$CG_BUILD_TREE_ID" && -r "${rroot}/etc/RELEASE_INFO" && ! -L "${rroot}/etc/RELEASE_INFO" ]]; then
+    local _rtid=""
+    _rtid="$(awk -F= '$1=="CG_REL_TREE_ID"{gsub(/"/,"",$2); print $2; exit}' "${rroot}/etc/RELEASE_INFO" 2>/dev/null || true)"
+    [[ "$_rtid" =~ ^[0-9a-f]{40}$ ]] && CG_BUILD_TREE_ID="$_rtid"
+  fi
+
   if [[ "$CG_BUILD_COMMIT" == "unknown" ]] && command -v git >/dev/null 2>&1; then
-    local rroot
-    rroot="$(cg_repo_root)"
     if [[ -d "${rroot}/.git" ]]; then
       local git_sha=""
       git_sha="$(git -C "$rroot" rev-parse HEAD 2>/dev/null || true)"
       [[ -n "$git_sha" ]] && CG_BUILD_COMMIT="$git_sha"
     fi
   fi
+}
+
+_cg_is_commit_installed() {
+  local cand="${1:-}"
+  [[ "$cand" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$cand" == "${CG_BUILD_COMMIT:-}" ]] && return 0
+  [[ -n "${CG_BUILD_TREE_ID:-}" && "$cand" == "$CG_BUILD_TREE_ID" ]] && return 0
+  return 1
 }
 
 cg_about_show() {
@@ -97,12 +113,24 @@ cg_about_show() {
 }
 
 # ------------------------------------------------------------------------------
-# Transporte Universal HTTPS sin git, Release-Pack y Verificación ssh-keygen -Y (ADR-022)
+# Transporte Universal HTTPS sin git, Release-Pack, Árbol Firmado y ssh-keygen -Y (ADR-022/ADR-023)
 # ------------------------------------------------------------------------------
 readonly CG_RELEASE_SSH_NAMESPACE="clamguard-release@workstation-clamguard"
+readonly CG_TREE_SSH_NAMESPACE="clamguard-tree@workstation-clamguard"
+
+_cg_updater_github_slug() {
+  local u=""
+  for u in "${CG_REPO_GIT_URL:-}" "${CG_REPO_URL:-}"; do
+    if [[ "$u" =~ ^https?://github\.com/([^/]+/[^/.]+)(\.git)?/?$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done
+  return 1
+}
 
 _cg_updater_use_release_channel() {
-  if [[ -n "${CG_RELEASE_BASE_URL:-}" ]]; then
+  if [[ -n "${CG_RELEASE_BASE_URL:-}" || -n "${CG_TREE_RAW_BASE_URL:-}" || -n "${CG_TREE_ARCHIVE_URL:-}" ]]; then
     return 0
   fi
   if [[ "${CG_REPO_GIT_URL:-}" =~ ^https?:// ]] || ! command -v git >/dev/null 2>&1; then
@@ -117,6 +145,36 @@ _cg_updater_release_base_url() {
   else
     printf '%s/releases/latest/download\n' "${CG_REPO_URL%/}"
   fi
+}
+
+_cg_updater_tree_raw_base_url() {
+  if [[ -n "${CG_TREE_RAW_BASE_URL:-}" ]]; then
+    printf '%s\n' "${CG_TREE_RAW_BASE_URL%/}"
+    return 0
+  fi
+  if [[ -z "${CG_RELEASE_BASE_URL:-}" ]]; then
+    local gh_slug=""
+    if gh_slug="$(_cg_updater_github_slug)"; then
+      printf 'https://raw.githubusercontent.com/%s/%s\n' "$gh_slug" "${CG_REPO_BRANCH:-main}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_cg_updater_tree_archive_url() {
+  if [[ -n "${CG_TREE_ARCHIVE_URL:-}" ]]; then
+    printf '%s\n' "${CG_TREE_ARCHIVE_URL}"
+    return 0
+  fi
+  if [[ -z "${CG_RELEASE_BASE_URL:-}" ]]; then
+    local gh_slug=""
+    if gh_slug="$(_cg_updater_github_slug)"; then
+      printf 'https://github.com/%s/archive/refs/heads/%s.tar.gz\n' "$gh_slug" "${CG_REPO_BRANCH:-main}"
+      return 0
+    fi
+  fi
+  return 1
 }
 
 _cg_http_fetch_url() {
@@ -147,17 +205,36 @@ _cg_http_fetch_url() {
 }
 
 _cg_update_fetch_remote_release_info() {
-  local base_url tmp_rel
+  local max_sec="${1:-4}"
+  [[ "$max_sec" =~ ^[0-9]+$ ]] || max_sec=4
+
+  local base_url tmp_rel fetched="false" default_ch="release" tree_raw_base=""
   base_url="$(_cg_updater_release_base_url)"
   tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null)" || return 1
 
   CG_REMOTE_REL_VERSION=""
   CG_REMOTE_REL_TAG=""
   CG_REMOTE_REL_COMMIT=""
+  CG_REMOTE_REL_TREE_ID=""
+  CG_REMOTE_REL_CHANNEL=""
   CG_REMOTE_REL_DATE_ISO=""
   CG_REMOTE_REL_TARBALL="workstation-clamguard.tar.gz"
 
-  if ! _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" 4; then
+  if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
+    if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" "$max_sec"; then
+      fetched="true"
+      default_ch="release"
+    fi
+  fi
+
+  if [[ "$fetched" != "true" ]] && tree_raw_base="$(_cg_updater_tree_raw_base_url 2>/dev/null)"; then
+    if _cg_http_fetch_url "${tree_raw_base}/etc/RELEASE_INFO" "$tmp_rel" "$max_sec"; then
+      fetched="true"
+      default_ch="tree"
+    fi
+  fi
+
+  if [[ "$fetched" != "true" ]]; then
     rm -f "$tmp_rel" 2>/dev/null || true
     return 1
   fi
@@ -174,12 +251,19 @@ _cg_update_fetch_remote_release_info() {
     case "$key" in
       CG_REL_VERSION)  CG_REMOTE_REL_VERSION="$val" ;;
       CG_REL_TAG)      CG_REMOTE_REL_TAG="$val" ;;
+      CG_REL_TREE_ID)  CG_REMOTE_REL_TREE_ID="$val" ;;
       CG_REL_COMMIT)   CG_REMOTE_REL_COMMIT="$val" ;;
+      CG_REL_CHANNEL)  CG_REMOTE_REL_CHANNEL="$val" ;;
       CG_REL_DATE_ISO) CG_REMOTE_REL_DATE_ISO="$val" ;;
       CG_REL_TARBALL)  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+$ ]] && CG_REMOTE_REL_TARBALL="$val" ;;
     esac
   done < "$tmp_rel"
   rm -f "$tmp_rel" 2>/dev/null || true
+
+  if [[ -z "$CG_REMOTE_REL_COMMIT" && "$CG_REMOTE_REL_TREE_ID" =~ ^[0-9a-f]{40}$ ]]; then
+    CG_REMOTE_REL_COMMIT="$CG_REMOTE_REL_TREE_ID"
+  fi
+  [[ -n "$CG_REMOTE_REL_CHANNEL" ]] || CG_REMOTE_REL_CHANNEL="$default_ch"
 
   [[ "$CG_REMOTE_REL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || return 1
   return 0
@@ -360,9 +444,13 @@ cg_release_pack() {
   find "$pkg_dir" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
   rm -rf "${pkg_dir}/.git" "${pkg_dir}/.dev_cache" "${pkg_dir}/.agents" 2>/dev/null || true
 
+  local pkg_tree_id=""
+  pkg_tree_id="$(cg_compute_productive_tree_id "$pkg_dir" 2>/dev/null || true)"
+
   cat > "${pkg_dir}/BUILD_INFO" <<EOF
 CG_BUILD_VERSION="${ver}"
 CG_BUILD_COMMIT="${commit_sha}"
+CG_BUILD_TREE_ID="${pkg_tree_id}"
 CG_BUILD_RELEASE_TAG="${rel_tag}"
 CG_BUILD_DATE_ISO="${now_iso}"
 EOF
@@ -376,6 +464,7 @@ EOF
 CG_REL_VERSION="${ver}"
 CG_REL_TAG="${rel_tag}"
 CG_REL_COMMIT="${commit_sha}"
+CG_REL_TREE_ID="${pkg_tree_id}"
 CG_REL_DATE_ISO="${now_iso}"
 CG_REL_TARBALL="${tar_name}"
 EOF
@@ -398,6 +487,272 @@ EOF
   cg_log_ok "Release empaquetado y firmado en ${abs_out} (tag=${rel_tag}, commit=$(cg_format_short_commit "$commit_sha")):"
   printf '  - %s\n  - %s\n  - %s\n  - %s\n' \
     "${abs_out}/${tar_name}" "${abs_out}/RELEASE_INFO" "${abs_out}/SHA256SUMS" "${abs_out}/SHA256SUMS.sshsig"
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# Manifiesto Determinista de Árbol Productivo y Firma SSH In-Tree (ADR-023)
+# ------------------------------------------------------------------------------
+cg_generate_tree_manifest() {
+  local repo_dir="${1:-}"
+  local out_manifest="${2:-}"
+  [[ -n "$repo_dir" && -d "$repo_dir" && -n "$out_manifest" ]] || return 1
+  command -v sha256sum >/dev/null 2>&1 || return 1
+
+  (
+    cd "$repo_dir" || exit 1
+    local -a rel_files=()
+    local d f
+    for d in bin lib etc desktop plugins.d; do
+      [[ -d "$d" ]] || continue
+      while IFS= read -r -d '' f; do
+        f="${f#./}"
+        case "$f" in
+          etc/MANIFEST.sha256|etc/MANIFEST.sha256.sshsig|etc/RELEASE_INFO) continue ;;
+          */__pycache__/*|*.pyc) continue ;;
+        esac
+        rel_files+=("$f")
+      done < <(find "$d" -type f -print0 2>/dev/null)
+    done
+    for f in LICENSE README.md .gitignore .gitattributes; do
+      [[ -f "$f" && ! -L "$f" ]] && rel_files+=("$f")
+    done
+    (( ${#rel_files[@]} > 0 )) || exit 1
+
+    local -a sorted_files=()
+    mapfile -t sorted_files < <(printf '%s\n' "${rel_files[@]}" | LC_ALL=C sort -u)
+    LC_ALL=C sha256sum -- "${sorted_files[@]}"
+  ) > "$out_manifest"
+}
+
+cg_compute_productive_tree_id() {
+  local repo_dir="${1:-}"
+  [[ -n "$repo_dir" && -d "$repo_dir" ]] || return 1
+  local tmp_m="" full_hash=""
+  tmp_m="$(mktemp "${TMPDIR:-/tmp}/cg_tree_m.XXXXXX" 2>/dev/null)" || return 1
+  if ! cg_generate_tree_manifest "$repo_dir" "$tmp_m"; then
+    rm -f "$tmp_m" 2>/dev/null || true
+    return 1
+  fi
+  full_hash="$(sha256sum -- "$tmp_m" 2>/dev/null | awk '{print $1}' || true)"
+  rm -f "$tmp_m" 2>/dev/null || true
+  [[ "$full_hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "${full_hash:0:40}"
+  return 0
+}
+
+cg_sign_tree() {
+  local ver="${CG_VERSION}"
+  local sign_key="${HOME:-/root}/.ssh/clamguard_signing_ed25519"
+  local repo_dir=""
+  local install_hook="false"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --version)      shift; ver="${1:-$CG_VERSION}" ;;
+      --sign-key)     shift; sign_key="${1:-}" ;;
+      --repo-dir)     shift; repo_dir="${1:-}" ;;
+      --install-hook) install_hook="true" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'sign-tree': $1"
+        return 64
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$repo_dir" ]] || repo_dir="$(cg_repo_root)"
+  if [[ ! -d "${repo_dir}/etc" || ! -d "${repo_dir}/lib" || ! -d "${repo_dir}/bin" ]]; then
+    cg_log_error "Directorio de repositorio inválido para 'sign-tree': '${repo_dir}'."
+    return 1
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+    cg_log_error "sign-tree requiere sha256sum y ssh-keygen (OpenSSH)."
+    return 1
+  fi
+  if [[ -z "$sign_key" || ! -r "$sign_key" || -L "$sign_key" ]]; then
+    cg_log_error "Clave privada SSH de firma no encontrada o ilegible: '${sign_key}'. Pasa --sign-key <RUTA>."
+    return 1
+  fi
+
+  local manifest_file="${repo_dir}/etc/MANIFEST.sha256"
+  local sig_file="${repo_dir}/etc/MANIFEST.sha256.sshsig"
+  local rel_file="${repo_dir}/etc/RELEASE_INFO"
+  local tmp_m=""
+  tmp_m="$(mktemp "${TMPDIR:-/tmp}/cg_manifest.XXXXXX" 2>/dev/null)" || return 1
+
+  if ! cg_generate_tree_manifest "$repo_dir" "$tmp_m"; then
+    rm -f "$tmp_m" 2>/dev/null || true
+    cg_log_error "Error generando el manifiesto determinista de archivos productivos."
+    return 1
+  fi
+  chmod 0644 "$tmp_m"
+  cp -f "$tmp_m" "$manifest_file"
+  rm -f "$tmp_m" 2>/dev/null || true
+  chmod 0644 "$manifest_file"
+
+  local full_hash="" tree_id=""
+  full_hash="$(sha256sum -- "$manifest_file" 2>/dev/null | awk '{print $1}' || true)"
+  if [[ ! "$full_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    cg_log_error "No se pudo calcular el SHA-256 de '${manifest_file}'."
+    return 1
+  fi
+  tree_id="${full_hash:0:40}"
+
+  rm -f "${manifest_file}.sig" "$sig_file"
+  if ! ssh-keygen -Y sign -f "$sign_key" -n "$CG_TREE_SSH_NAMESPACE" "$manifest_file" >/dev/null 2>&1; then
+    cg_log_error "Fallo al firmar '${manifest_file}' con ssh-keygen -Y sign."
+    return 1
+  fi
+  mv -f "${manifest_file}.sig" "$sig_file"
+  chmod 0644 "$sig_file"
+
+  local now_iso
+  now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  cat > "$rel_file" <<EOF
+CG_REL_VERSION="${ver}"
+CG_REL_TREE_ID="${tree_id}"
+CG_REL_COMMIT="${tree_id}"
+CG_REL_CHANNEL="tree"
+CG_REL_DATE_ISO="${now_iso}"
+EOF
+  chmod 0644 "$rel_file"
+
+  if [[ "$install_hook" == "true" ]]; then
+    if [[ -d "${repo_dir}/.git/hooks" ]]; then
+      local hook_file="${repo_dir}/.git/hooks/pre-commit"
+      cat > "$hook_file" <<'HOOK_EOF'
+#!/usr/bin/env bash
+# Auto-generado por Workstation-ClamGuard `clamguard sign-tree --install-hook` (ADR-023)
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if git diff --cached --name-only | grep -Eq '^(bin/|lib/|etc/|desktop/|plugins\.d/|LICENSE$|README\.md$|\.gitignore$|\.gitattributes$)'; then
+  "${REPO_ROOT}/bin/clamguard" sign-tree --repo-dir "$REPO_ROOT"
+  git add "${REPO_ROOT}/etc/MANIFEST.sha256" "${REPO_ROOT}/etc/MANIFEST.sha256.sshsig" "${REPO_ROOT}/etc/RELEASE_INFO"
+fi
+HOOK_EOF
+      chmod 0755 "$hook_file"
+      cg_log_ok "Hook pre-commit instalado en '${hook_file}'."
+    else
+      cg_log_warn "No se encontró '${repo_dir}/.git/hooks'; se omitió --install-hook."
+    fi
+  fi
+
+  cg_log_ok "Árbol productivo firmado (TREE_ID=$(cg_format_short_commit "$tree_id"), v${ver}):"
+  printf '  - %s\n  - %s\n  - %s\n' "$manifest_file" "$sig_file" "$rel_file"
+  return 0
+}
+
+cg_update_verify_tree_ssh() {
+  local repo_dir="${1:-}"
+  local pinned_signers="${2:-}"
+  [[ -n "$repo_dir" && -d "$repo_dir" ]] || return 65
+
+  local manifest_file="${repo_dir}/etc/MANIFEST.sha256"
+  local sig_file="${repo_dir}/etc/MANIFEST.sha256.sshsig"
+  local rel_file="${repo_dir}/etc/RELEASE_INFO"
+
+  if [[ -L "$manifest_file" || ! -f "$manifest_file" || ! -s "$manifest_file" \
+     || -L "$sig_file" || ! -f "$sig_file" || ! -s "$sig_file" \
+     || -L "$rel_file" || ! -f "$rel_file" || ! -s "$rel_file" ]]; then
+    cg_log_error "Verificación de árbol rechazada: faltan etc/MANIFEST.sha256, etc/MANIFEST.sha256.sshsig o etc/RELEASE_INFO."
+    return 65
+  fi
+
+  if ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+    cg_log_error "Verificación SSH de árbol rechazada: faltan ssh-keygen o sha256sum en PATH."
+    return 65
+  fi
+
+  # Rechazar cualquier symlink dentro de directorios productivos del árbol descargado
+  local sym_found=""
+  local _sdir
+  for _sdir in bin lib etc desktop plugins.d; do
+    [[ -d "${repo_dir}/${_sdir}" ]] || continue
+    sym_found="$(find "${repo_dir}/${_sdir}" -type l -print -quit 2>/dev/null || true)"
+    if [[ -n "$sym_found" ]]; then
+      cg_log_error "Verificación de árbol rechazada: enlace simbólico no permitido ('${sym_found}')."
+      return 65
+    fi
+  done
+
+  local signers_file="$pinned_signers"
+  if [[ -z "$signers_file" ]]; then
+    if ! signers_file="$(cg_resolve_allowed_signers_file)"; then
+      cg_log_error "Verificación SSH de árbol rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC})."
+      return 65
+    fi
+  fi
+
+  if [[ -L "$signers_file" || ! -f "$signers_file" || ! -r "$signers_file" ]]; then
+    cg_log_error "Verificación SSH de árbol rechazada: archivo allowed_signers inválido ('${signers_file}')."
+    return 65
+  fi
+
+  if ! grep -Eqv '^[[:space:]]*(#|$)' "$signers_file" 2>/dev/null; then
+    cg_log_error "Verificación SSH de árbol rechazada: allowed_signers sin claves activas ('${signers_file}')."
+    return 65
+  fi
+
+  if [[ -z "${CG_ROOT_PREFIX:-}" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+    local s_uid s_mode
+    s_uid="$(stat -c '%u' -- "$signers_file" 2>/dev/null || echo 1)"
+    s_mode="$(stat -c '%a' -- "$signers_file" 2>/dev/null || echo 777)"
+    if [[ "$s_uid" != "0" ]] || (( (8#${s_mode} & 8#0022) != 0 )); then
+      cg_log_error "Verificación SSH de árbol rechazada: permisos o propietario inseguros en '${signers_file}' (uid=${s_uid}, mode=${s_mode})."
+      return 65
+    fi
+  fi
+
+  local matched_principal=""
+  matched_principal="$(ssh-keygen -Y find-principals -s "$sig_file" -f "$signers_file" 2>/dev/null | head -n1 || true)"
+  if [[ -z "$matched_principal" ]]; then
+    local _P_COUNT="" _P_PRINCIPAL="" _P_KEY_TYPE="" _P_PUBKEY="" _P_FINGERPRINT="" _P_CANON=""
+    _cg_parse_signers_info "$signers_file" _P >/dev/null 2>&1 || true
+    matched_principal="$_P_PRINCIPAL"
+  fi
+  if [[ -z "$matched_principal" ]]; then
+    cg_log_error "Verificación SSH de árbol fallida: ningún firmante en '${signers_file}' coincide con etc/MANIFEST.sha256.sshsig."
+    return 65
+  fi
+
+  if ! ssh-keygen -Y verify \
+      -f "$signers_file" \
+      -I "$matched_principal" \
+      -n "$CG_TREE_SSH_NAMESPACE" \
+      -s "$sig_file" < "$manifest_file" >/dev/null 2>&1; then
+    cg_log_error "Verificación criptográfica SSH fallida para etc/MANIFEST.sha256.sshsig contra '${signers_file}'. Actualización bloqueada."
+    return 65
+  fi
+
+  # Recalcular manifiesto completo del árbol extraído y exigir coincidencia byte a byte
+  # (rechaza archivos modificados, faltantes y cualquier archivo extra no inventariado).
+  local actual_manifest=""
+  actual_manifest="$(mktemp "${TMPDIR:-/tmp}/cg_actual_m.XXXXXX" 2>/dev/null)" || return 65
+  if ! cg_generate_tree_manifest "$repo_dir" "$actual_manifest"; then
+    rm -f "$actual_manifest" 2>/dev/null || true
+    cg_log_error "Error recalculando el manifiesto real del árbol descargado."
+    return 65
+  fi
+
+  if ! cmp -s "$manifest_file" "$actual_manifest"; then
+    rm -f "$actual_manifest" 2>/dev/null || true
+    cg_log_error "Integridad del árbol productivo fallida: archivo modificado, faltante o archivo extra no inventariado detectado (fail-closed)."
+    return 65
+  fi
+  rm -f "$actual_manifest" 2>/dev/null || true
+
+  # Verificar coherencia entre etc/MANIFEST.sha256 y CG_REL_TREE_ID en etc/RELEASE_INFO
+  local expected_tid="" actual_mhash="" actual_tid=""
+  expected_tid="$(awk -F= '$1=="CG_REL_TREE_ID"{gsub(/"/,"",$2); print $2; exit}' "$rel_file" 2>/dev/null || true)"
+  actual_mhash="$(sha256sum -- "$manifest_file" 2>/dev/null | awk '{print $1}' || true)"
+  actual_tid="${actual_mhash:0:40}"
+  if [[ ! "$expected_tid" =~ ^[0-9a-f]{40}$ || "$expected_tid" != "$actual_tid" ]]; then
+    cg_log_error "Coherencia fallida entre etc/RELEASE_INFO (TREE_ID=${expected_tid:-ausente}) y etc/MANIFEST.sha256 (${actual_tid:-error})."
+    return 65
+  fi
+
+  cg_log_ok "Firma SSH de árbol (${matched_principal}) e integridad completa de archivos verificadas contra '${signers_file}'."
   return 0
 }
 
@@ -798,7 +1153,7 @@ cg_update_cache_read() {
   cg_resolve_allowed_signers_file >/dev/null 2>&1 && CG_UPD_SIGNERS_OK="true"
 
   if [[ "$CG_UPD_REMOTE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-    if [[ "$CG_BUILD_COMMIT" == "$CG_UPD_REMOTE_COMMIT" ]]; then
+    if _cg_is_commit_installed "$CG_UPD_REMOTE_COMMIT"; then
       CG_UPD_AVAILABLE="false"
     else
       CG_UPD_AVAILABLE="true"
@@ -832,7 +1187,7 @@ cg_update_cache_write() {
   local now_ep now_iso avail="true" signers_ok="false"
   now_ep="$(date -u '+%s')"
   now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  [[ "$CG_BUILD_COMMIT" == "$remote_commit" ]] && avail="false"
+  _cg_is_commit_installed "$remote_commit" && avail="false"
   cg_resolve_allowed_signers_file >/dev/null 2>&1 && signers_ok="true"
 
   local target_file="" target_dir="" mode="0600"
@@ -855,6 +1210,7 @@ cg_update_cache_write() {
 CG_UPD_CHECKED_EPOCH="${now_ep}"
 CG_UPD_CHECKED_ISO="${now_iso}"
 CG_UPD_LOCAL_COMMIT="${CG_BUILD_COMMIT}"
+CG_UPD_LOCAL_TREE_ID="${CG_BUILD_TREE_ID:-}"
 CG_UPD_REMOTE_COMMIT="${remote_commit}"
 CG_UPD_AVAILABLE="${avail}"
 CG_UPD_SIGNERS_OK="${signers_ok}"
@@ -872,8 +1228,11 @@ EOF
 }
 
 _cg_update_ls_remote_fast() {
+  local max_sec="${1:-4}"
+  [[ "$max_sec" =~ ^[0-9]+$ ]] || max_sec=4
+
   if _cg_updater_use_release_channel; then
-    if _cg_update_fetch_remote_release_info; then
+    if _cg_update_fetch_remote_release_info "$max_sec"; then
       printf '%s\n' "$CG_REMOTE_REL_COMMIT"
       return 0
     fi
@@ -882,7 +1241,7 @@ _cg_update_ls_remote_fast() {
   command -v git >/dev/null 2>&1 || return 1
   local remote_line=""
   if command -v timeout >/dev/null 2>&1; then
-    remote_line="$(GIT_TERMINAL_PROMPT=0 timeout 4 git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
+    remote_line="$(GIT_TERMINAL_PROMPT=0 timeout "$max_sec" git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
   else
     remote_line="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$CG_REPO_GIT_URL" "refs/heads/${CG_REPO_BRANCH}" 2>/dev/null | head -n1 || true)"
   fi
@@ -916,7 +1275,7 @@ cg_update_refresh_cache() {
   fi
 
   local remote_commit=""
-  if ! remote_commit="$(_cg_update_ls_remote_fast)"; then
+  if ! remote_commit="$(_cg_update_ls_remote_fast 4)"; then
     if [[ "$quiet" != "true" ]]; then
       cg_log_warn "No se pudo consultar el repositorio remoto (${CG_REPO_GIT_URL})."
     fi
@@ -965,7 +1324,7 @@ cg_update_check() {
       return 1
     fi
 
-    if ! remote_commit="$(_cg_update_ls_remote_fast)"; then
+    if ! remote_commit="$(_cg_update_ls_remote_fast 15)"; then
       if [[ "$json_mode" == "true" ]]; then
         printf '{"ok": false, "error": "No se pudo consultar el canal de lanzamientos (%s).", "repo_url": "%s"}\n' \
           "$(cg_json_escape "$(_cg_updater_release_base_url)")" "$(cg_json_escape "$CG_REPO_URL")"
@@ -980,7 +1339,7 @@ cg_update_check() {
   fi
 
   local update_avail="true" status_lbl="update_available"
-  if [[ "$CG_BUILD_COMMIT" == "$remote_commit" ]]; then
+  if _cg_is_commit_installed "$remote_commit"; then
     update_avail="false"
     status_lbl="up_to_date"
   fi
@@ -1117,81 +1476,123 @@ cg_update_apply() {
   fi
   chmod 0700 "$stage_dir" 2>/dev/null || true
 
+  local applied_channel="git"
   if [[ "$use_release_ch" == "true" ]]; then
     local base_url dl_dir tar_name="workstation-clamguard.tar.gz"
+    local rel_fetched="false" tree_arch_url=""
     base_url="$(_cg_updater_release_base_url)"
     dl_dir="${stage_dir}/dl"
     mkdir -p "$dl_dir"
 
-    cg_log_step "Descargando paquete de lanzamiento HTTPS desde ${base_url} (sin git)..."
     [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando paquete HTTPS…"
 
-    if ! _cg_http_fetch_url "${base_url}/RELEASE_INFO" "${dl_dir}/RELEASE_INFO" 10; then
-      rm -rf "$stage_dir"
-      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
-      exec {lock_fd}>&-
-      cg_log_error "No se pudo descargar RELEASE_INFO desde ${base_url}."
-      return 1
+    if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
+      if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "${dl_dir}/RELEASE_INFO" 15; then
+        rel_fetched="true"
+      fi
     fi
 
-    local rel_tar_val=""
-    rel_tar_val="$(awk -F= '$1=="CG_REL_TARBALL"{gsub(/"/,"",$2); print $2; exit}' "${dl_dir}/RELEASE_INFO" 2>/dev/null || true)"
-    [[ -n "$rel_tar_val" && "$rel_tar_val" =~ ^[A-Za-z0-9._-]+$ ]] && tar_name="$rel_tar_val"
+    if [[ "$rel_fetched" == "true" ]]; then
+      applied_channel="release"
+      cg_log_step "Descargando paquete de lanzamiento HTTPS desde ${base_url} (sin git)..."
 
-    if ! _cg_http_fetch_url "${base_url}/${tar_name}" "${dl_dir}/${tar_name}" 60; then
-      rm -rf "$stage_dir"
-      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
-      exec {lock_fd}>&-
-      cg_log_error "No se pudo descargar el paquete ${tar_name} desde ${base_url}."
-      return 1
-    fi
+      local rel_tar_val=""
+      rel_tar_val="$(awk -F= '$1=="CG_REL_TARBALL"{gsub(/"/,"",$2); print $2; exit}' "${dl_dir}/RELEASE_INFO" 2>/dev/null || true)"
+      [[ -n "$rel_tar_val" && "$rel_tar_val" =~ ^[A-Za-z0-9._-]+$ ]] && tar_name="$rel_tar_val"
 
-    if [[ "$allow_unsigned" != "true" ]]; then
-      if ! _cg_http_fetch_url "${base_url}/SHA256SUMS" "${dl_dir}/SHA256SUMS" 10 \
-         || ! _cg_http_fetch_url "${base_url}/SHA256SUMS.sshsig" "${dl_dir}/SHA256SUMS.sshsig" 10; then
+      if ! _cg_http_fetch_url "${base_url}/${tar_name}" "${dl_dir}/${tar_name}" 60; then
         rm -rf "$stage_dir"
-        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
         exec {lock_fd}>&-
-        cg_log_error "Faltan SHA256SUMS o SHA256SUMS.sshsig en ${base_url}; actualización bloqueada (fail-closed)."
-        return 65
+        cg_log_error "No se pudo descargar el paquete ${tar_name} desde ${base_url}."
+        return 1
       fi
 
-      local sig_rc=0
-      cg_update_verify_release_ssh \
-        "${dl_dir}/SHA256SUMS" "${dl_dir}/SHA256SUMS.sshsig" \
-        "${dl_dir}/${tar_name}" "${dl_dir}/RELEASE_INFO" "$pinned_signers" || sig_rc=$?
-      if (( sig_rc != 0 )); then
-        rm -rf "$stage_dir"
-        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
-        exec {lock_fd}>&-
-        return "$sig_rc"
+      if [[ "$allow_unsigned" != "true" ]]; then
+        if ! _cg_http_fetch_url "${base_url}/SHA256SUMS" "${dl_dir}/SHA256SUMS" 15 \
+           || ! _cg_http_fetch_url "${base_url}/SHA256SUMS.sshsig" "${dl_dir}/SHA256SUMS.sshsig" 15; then
+          rm -rf "$stage_dir"
+          [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+          exec {lock_fd}>&-
+          cg_log_error "Faltan SHA256SUMS o SHA256SUMS.sshsig en ${base_url}; actualización bloqueada (fail-closed)."
+          return 65
+        fi
+
+        local sig_rc=0
+        cg_update_verify_release_ssh \
+          "${dl_dir}/SHA256SUMS" "${dl_dir}/SHA256SUMS.sshsig" \
+          "${dl_dir}/${tar_name}" "${dl_dir}/RELEASE_INFO" "$pinned_signers" || sig_rc=$?
+        if (( sig_rc != 0 )); then
+          rm -rf "$stage_dir"
+          [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+          exec {lock_fd}>&-
+          return "$sig_rc"
+        fi
+      else
+        cg_log_warn "Actualización HTTPS aplicada con --allow-unsigned por confirmación explícita del administrador."
       fi
-    else
-      cg_log_warn "Actualización HTTPS aplicada con --allow-unsigned por confirmación explícita del administrador."
-    fi
 
-    local tar_rc=0
-    _cg_verify_safe_tarball "${dl_dir}/${tar_name}" || tar_rc=$?
-    if (( tar_rc != 0 )); then
-      rm -rf "$stage_dir"
-      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
-      exec {lock_fd}>&-
-      return "$tar_rc"
-    fi
+      local tar_rc=0
+      _cg_verify_safe_tarball "${dl_dir}/${tar_name}" || tar_rc=$?
+      if (( tar_rc != 0 )); then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        return "$tar_rc"
+      fi
 
-    local extract_dir="${stage_dir}/extract"
-    mkdir -p "$extract_dir"
-    if ! tar --no-same-owner --no-same-permissions -xzf "${dl_dir}/${tar_name}" -C "$extract_dir" 2>/dev/null; then
-      rm -rf "$stage_dir"
-      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
-      exec {lock_fd}>&-
-      cg_log_error "Error al extraer el paquete ${tar_name}."
-      return 1
-    fi
+      local extract_dir="${stage_dir}/extract"
+      mkdir -p "$extract_dir"
+      if ! tar --no-same-owner --no-same-permissions -xzf "${dl_dir}/${tar_name}" -C "$extract_dir" 2>/dev/null; then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        cg_log_error "Error al extraer el paquete ${tar_name}."
+        return 1
+      fi
 
-    if [[ -d "${extract_dir}/Workstation-ClamGuard" ]]; then
-      mv "${extract_dir}/Workstation-ClamGuard" "${stage_dir}/repo"
-    else
+      if [[ -d "${extract_dir}/Workstation-ClamGuard" ]]; then
+        mv "${extract_dir}/Workstation-ClamGuard" "${stage_dir}/repo"
+      else
+        local first_dir=""
+        first_dir="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+        if [[ -n "$first_dir" && -x "${first_dir}/bin/clamguard" ]]; then
+          mv "$first_dir" "${stage_dir}/repo"
+        else
+          mv "$extract_dir" "${stage_dir}/repo"
+        fi
+      fi
+    elif tree_arch_url="$(_cg_updater_tree_archive_url 2>/dev/null)"; then
+      applied_channel="tree"
+      cg_log_step "Descargando árbol firmado HTTPS desde ${tree_arch_url} (sin git)..."
+
+      if ! _cg_http_fetch_url "$tree_arch_url" "${dl_dir}/tree.tar.gz" 60; then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        cg_log_error "No se pudo descargar el tarball de rama desde ${tree_arch_url}."
+        return 1
+      fi
+
+      local tar_rc=0
+      _cg_verify_safe_tarball "${dl_dir}/tree.tar.gz" || tar_rc=$?
+      if (( tar_rc != 0 )); then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        return "$tar_rc"
+      fi
+
+      local extract_dir="${stage_dir}/extract"
+      mkdir -p "$extract_dir"
+      if ! tar --no-same-owner --no-same-permissions -xzf "${dl_dir}/tree.tar.gz" -C "$extract_dir" 2>/dev/null; then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+        exec {lock_fd}>&-
+        cg_log_error "Error al extraer el tarball de rama desde ${tree_arch_url}."
+        return 1
+      fi
+
       local first_dir=""
       first_dir="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
       if [[ -n "$first_dir" && -x "${first_dir}/bin/clamguard" ]]; then
@@ -1199,6 +1600,25 @@ cg_update_apply() {
       else
         mv "$extract_dir" "${stage_dir}/repo"
       fi
+
+      if [[ "$allow_unsigned" != "true" ]]; then
+        local sig_rc=0
+        cg_update_verify_tree_ssh "${stage_dir}/repo" "$pinned_signers" || sig_rc=$?
+        if (( sig_rc != 0 )); then
+          rm -rf "$stage_dir"
+          [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+          exec {lock_fd}>&-
+          return "$sig_rc"
+        fi
+      else
+        cg_log_warn "Actualización de árbol HTTPS aplicada con --allow-unsigned por confirmación explícita del administrador."
+      fi
+    else
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+      exec {lock_fd}>&-
+      cg_log_error "No se pudo descargar RELEASE_INFO desde ${base_url}."
+      return 1
     fi
   else
     cg_log_step "Descargando última versión de ${CG_APP_NAME} desde ${CG_REPO_GIT_URL} (${CG_REPO_BRANCH})..."
@@ -1299,7 +1719,9 @@ cg_update_apply() {
   fi
 
   cg_read_build_info
-  if [[ "$CG_BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+  if [[ "$applied_channel" == "tree" && "${CG_BUILD_TREE_ID:-}" =~ ^[0-9a-f]{40}$ ]]; then
+    cg_update_cache_write "$CG_BUILD_TREE_ID" || true
+  elif [[ "$CG_BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
     cg_update_cache_write "$CG_BUILD_COMMIT" || true
   fi
   rm -f "$CG_UPDATE_NOTIFIED_FILE" 2>/dev/null || true

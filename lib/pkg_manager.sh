@@ -517,7 +517,7 @@ _cg_pkg_start_active_trays() {
     return 0
   fi
 
-  local uid user sdisp stype sid reopen_cc uhome xdg_rt dbus_addr disp wdisp xauth spid env_dump
+  local uid user sdisp stype sid reopen_cc uhome xdg_rt dbus_addr disp wdisp xauth spid env_dump xdg_de d_sess
   while IFS=$'\t' read -r uid user sdisp stype sid; do
     [[ -n "$uid" && -n "$user" ]] || continue
 
@@ -547,6 +547,8 @@ _cg_pkg_start_active_trays() {
     disp="$sdisp"
     wdisp=""
     xauth=""
+    xdg_de=""
+    d_sess=""
 
     if [[ -z "$prefix" ]]; then
       # Leer variables reales de la sesión gráfica del usuario si están disponibles
@@ -554,11 +556,19 @@ _cg_pkg_start_active_trays() {
         spid="$(pgrep -u "$uid" -n -f 'cinnamon|mate-session|xfce4-session|gnome-shell|plasma' 2>/dev/null || true)"
         if [[ -n "$spid" && -r "/proc/${spid}/environ" ]]; then
           env_dump="$(tr '\0' '\n' < "/proc/${spid}/environ" 2>/dev/null || true)"
-          [[ -z "$disp" ]] && disp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="DISPLAY"{print $2; exit}')"
-          wdisp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="WAYLAND_DISPLAY"{print $2; exit}')"
-          xauth="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XAUTHORITY"{print $2; exit}')"
+          [[ -z "$disp" ]] && disp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="DISPLAY"{sub(/^[^=]*=/,""); print; exit}')"
+          wdisp="$(printf '%s\n' "$env_dump" | awk -F= '$1=="WAYLAND_DISPLAY"{sub(/^[^=]*=/,""); print; exit}')"
+          xauth="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XAUTHORITY"{sub(/^[^=]*=/,""); print; exit}')"
+          xdg_de="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XDG_CURRENT_DESKTOP"{sub(/^[^=]*=/,""); print; exit}')"
+          d_sess="$(printf '%s\n' "$env_dump" | awk -F= '$1=="DESKTOP_SESSION"{sub(/^[^=]*=/,""); print; exit}')"
+          [[ -z "$stype" ]] && stype="$(printf '%s\n' "$env_dump" | awk -F= '$1=="XDG_SESSION_TYPE"{sub(/^[^=]*=/,""); print; exit}')"
         fi
       fi
+      if [[ -n "$sid" ]] && command -v loginctl >/dev/null 2>&1; then
+        [[ -z "$xdg_de" ]] && xdg_de="$(loginctl show-session "$sid" -p Desktop --value 2>/dev/null || true)"
+        [[ -z "$stype" ]] && stype="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+      fi
+      [[ -z "$d_sess" && -n "$xdg_de" ]] && d_sess="${xdg_de,,}"
       if [[ -z "$wdisp" && "$stype" == "wayland" && -S "${xdg_rt}/wayland-0" ]]; then
         wdisp="wayland-0"
       fi
@@ -581,6 +591,9 @@ _cg_pkg_start_active_trays() {
         XDG_RUNTIME_DIR="$xdg_rt" \
         DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
         ${sid:+XDG_SESSION_ID="$sid"} \
+        ${stype:+XDG_SESSION_TYPE="$stype"} \
+        ${xdg_de:+XDG_CURRENT_DESKTOP="$xdg_de"} \
+        ${d_sess:+DESKTOP_SESSION="$d_sess"} \
         ${disp:+DISPLAY="$disp"} \
         ${wdisp:+WAYLAND_DISPLAY="$wdisp"} \
         ${xauth:+XAUTHORITY="$xauth"} \
@@ -1147,11 +1160,41 @@ EOF
         cp "${repo_root}/etc/allowed_signers" "$CG_ALLOWED_SIGNERS_ETC"
         chmod 0644 "$CG_ALLOWED_SIGNERS_ETC"
       fi
+    elif [[ -f "$CG_ALLOWED_SIGNERS_ETC" && ! -L "$CG_ALLOWED_SIGNERS_ETC" ]] \
+      && grep -Fq "$CG_OFFICIAL_SIGNER_PUBKEY" "$CG_ALLOWED_SIGNERS_ETC" 2>/dev/null \
+      && ! grep -Fq "clamguard-tree@workstation-clamguard" "$CG_ALLOWED_SIGNERS_ETC" 2>/dev/null; then
+      printf '%s namespaces="clamguard-release@workstation-clamguard,clamguard-tree@workstation-clamguard" %s %s\n' \
+        "$CG_OFFICIAL_SIGNER_PRINCIPAL" "$CG_OFFICIAL_SIGNER_KEY_TYPE" "$CG_OFFICIAL_SIGNER_PUBKEY" \
+        >> "$CG_ALLOWED_SIGNERS_ETC"
+      chmod 0644 "$CG_ALLOWED_SIGNERS_ETC"
     fi
   fi
 
+  for f in MANIFEST.sha256 MANIFEST.sha256.sshsig RELEASE_INFO; do
+    if [[ -f "${repo_root}/etc/${f}" && "${repo_root}/etc/${f}" != "${CG_INSTALL_SHARE_DIR}/etc/${f}" ]]; then
+      cp "${repo_root}/etc/${f}" "${CG_INSTALL_SHARE_DIR}/etc/${f}"
+      chmod 0644 "${CG_INSTALL_SHARE_DIR}/etc/${f}"
+    fi
+  done
+
   local build_commit="release-${CG_VERSION}"
+  local build_tree_id=""
   local build_tag=""
+  if declare -F cg_compute_productive_tree_id >/dev/null 2>&1 \
+     && [[ -f "${repo_root}/README.md" && -f "${repo_root}/.gitattributes" ]]; then
+    build_tree_id="$(cg_compute_productive_tree_id "$repo_root" 2>/dev/null || true)"
+  fi
+  if [[ -z "$build_tree_id" && -f "${repo_root}/etc/RELEASE_INFO" && ! -L "${repo_root}/etc/RELEASE_INFO" ]]; then
+    local _rtid=""
+    _rtid="$(awk -F= '$1=="CG_REL_TREE_ID"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/etc/RELEASE_INFO" 2>/dev/null || true)"
+    [[ "$_rtid" =~ ^[0-9a-f]{40}$ ]] && build_tree_id="$_rtid"
+  fi
+  if [[ -z "$build_tree_id" && -f "${repo_root}/BUILD_INFO" && ! -L "${repo_root}/BUILD_INFO" ]]; then
+    local _btid=""
+    _btid="$(awk -F= '$1=="CG_BUILD_TREE_ID"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/BUILD_INFO" 2>/dev/null || true)"
+    [[ "$_btid" =~ ^[0-9a-f]{40}$ ]] && build_tree_id="$_btid"
+  fi
+
   if command -v git >/dev/null 2>&1 && [[ -d "${repo_root}/.git" ]]; then
     local _gsha=""
     _gsha="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
@@ -1162,10 +1205,15 @@ EOF
     _ptag="$(awk -F= '$1=="CG_BUILD_RELEASE_TAG"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/BUILD_INFO" 2>/dev/null || true)"
     [[ -n "$_psha" ]] && build_commit="$_psha"
     [[ -n "$_ptag" ]] && build_tag="$_ptag"
+  elif [[ -f "${repo_root}/etc/RELEASE_INFO" && ! -L "${repo_root}/etc/RELEASE_INFO" ]]; then
+    local _rsha=""
+    _rsha="$(awk -F= '$1=="CG_REL_COMMIT"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/etc/RELEASE_INFO" 2>/dev/null || true)"
+    [[ -n "$_rsha" ]] && build_commit="$_rsha"
   fi
   cat > "$CG_BUILD_INFO_FILE" <<EOF
 CG_BUILD_VERSION="${CG_VERSION}"
 CG_BUILD_COMMIT="${build_commit}"
+CG_BUILD_TREE_ID="${build_tree_id}"
 CG_BUILD_RELEASE_TAG="${build_tag}"
 CG_BUILD_DATE_ISO="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 EOF

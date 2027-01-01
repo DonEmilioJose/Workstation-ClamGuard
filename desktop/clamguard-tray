@@ -1083,11 +1083,13 @@ def read_build_metadata(paths: GuardPaths) -> tuple:
     return ver, commit
 
 
-def read_full_build_commit(paths: GuardPaths) -> str:
+def read_full_build_identities(paths: GuardPaths) -> tuple:
     candidates = (
         Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
         Path("/usr/local/share/clamguard/BUILD_INFO"),
     )
+    commit = "unknown"
+    tree_id = ""
     for cand in candidates:
         if cand.is_file() and not cand.is_symlink():
             try:
@@ -1095,10 +1097,20 @@ def read_full_build_commit(paths: GuardPaths) -> str:
                     if ln.startswith("CG_BUILD_COMMIT="):
                         val = ln.split("=", 1)[1].strip().strip('"')
                         if val:
-                            return val
+                            commit = val
+                    elif ln.startswith("CG_BUILD_TREE_ID="):
+                        val = ln.split("=", 1)[1].strip().strip('"')
+                        if val:
+                            tree_id = val
+                if commit != "unknown" or tree_id:
+                    return commit, tree_id
             except OSError:
                 pass
-    return "unknown"
+    return commit, tree_id
+
+
+def read_full_build_commit(paths: GuardPaths) -> str:
+    return read_full_build_identities(paths)[0]
 
 
 def has_active_ssh_signers(paths: GuardPaths) -> bool:
@@ -1152,11 +1164,17 @@ def parse_update_state(paths: GuardPaths) -> dict:
         except (OSError, ValueError):
             continue
 
-    local_commit = read_full_build_commit(paths)
+    local_commit, local_tree_id = read_full_build_identities(paths)
     remote_commit = best_data.get("CG_UPD_REMOTE_COMMIT", "")
+    cached_local_tree_id = best_data.get("CG_UPD_LOCAL_TREE_ID", "")
     is_valid_remote = bool(re.fullmatch(r"[0-9a-f]{40}", remote_commit))
+    matches_local = (
+        (remote_commit == local_commit)
+        or bool(local_tree_id and remote_commit == local_tree_id)
+        or bool(cached_local_tree_id and remote_commit == cached_local_tree_id and local_commit != "unknown")
+    )
     update_available = bool(
-        is_valid_remote and local_commit != "unknown" and remote_commit != local_commit
+        is_valid_remote and local_commit != "unknown" and not matches_local
     )
     now = int(time.time())
     is_fresh = bool(best_epoch > 0 and 0 <= (now - best_epoch) < ttl_hours * 3600)
@@ -1173,12 +1191,75 @@ def parse_update_state(paths: GuardPaths) -> dict:
     }
 
 
+def detect_runtime_desktop_env() -> tuple:
+    de = (os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "").strip()
+    sess_type = (os.environ.get("XDG_SESSION_TYPE") or "").strip()
+
+    if (not de or not sess_type) and shutil.which("loginctl"):
+        sids = []
+        env_sid = os.environ.get("XDG_SESSION_ID", "").strip()
+        if env_sid:
+            sids.append(env_sid)
+        try:
+            proc = subprocess.run(
+                ["loginctl", "list-sessions", "--no-legend"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            my_uid = str(os.getuid())
+            for ln in (proc.stdout or "").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1] == my_uid and parts[0] not in sids:
+                    sids.append(parts[0])
+        except Exception:
+            pass
+
+        best_de = ""
+        best_type = ""
+        for sid in sids[:4]:
+            try:
+                sp = subprocess.run(
+                    ["loginctl", "show-session", sid, "-p", "Desktop", "-p", "Type", "-p", "State"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                kv = {}
+                for ln in (sp.stdout or "").splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        kv[k.strip()] = v.strip()
+                cand_de = kv.get("Desktop", "")
+                cand_type = kv.get("Type", "")
+                cand_state = kv.get("State", "")
+                if cand_type in ("x11", "wayland"):
+                    if not best_type or cand_state == "active":
+                        if cand_de:
+                            best_de = cand_de
+                        best_type = cand_type
+                    if cand_state == "active" and best_de and best_type:
+                        break
+                elif cand_de and not best_de:
+                    best_de = cand_de
+            except Exception:
+                continue
+
+        if not de and best_de:
+            de = best_de
+        if not sess_type and best_type:
+            sess_type = best_type
+
+    return (de or "desconocido"), (sess_type or "x11/wayland")
+
+
 def format_diagnostic_report(
     paths: GuardPaths, action: str = "", rc=None, detail: str = ""
 ) -> str:
     ver, commit = read_build_metadata(paths)
-    de = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "desconocido"
-    sess_type = os.environ.get("XDG_SESSION_TYPE") or "x11/wayland"
+    de, sess_type = detect_runtime_desktop_env()
     lines = [
         f"Aplicación: Workstation-ClamGuard v{ver} ({commit})",
         f"Entorno: {de} ({sess_type})",
