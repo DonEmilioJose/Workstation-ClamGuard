@@ -24,14 +24,13 @@ if [[ -z "${_CG_PATHS_EXCLUSIONS_LOADED:-}" ]]; then
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/paths_exclusions.sh"
 fi
 
-# Paquetes APT del ecosistema ClamAV y utilidades de estación de trabajo
+# Paquetes APT del ecosistema ClamAV y utilidades de estación de trabajo (sin clamtk — ADR-022)
 readonly -a CG_APT_CLAMAV_PACKAGES=(
   clamav
   clamav-freshclam
   clamav-daemon
   clamdscan
   libclamunrar
-  clamtk
   fangfrisch
   clamav-testfiles
   libnotify-bin
@@ -43,7 +42,6 @@ readonly -a CG_APT_CLAMAV_FALLBACK_PACKAGES=(
   clamav-freshclam
   clamav-daemon
   clamdscan
-  clamtk
   fangfrisch
   clamav-testfiles
   libnotify-bin
@@ -105,6 +103,10 @@ cg_pkg_govern_daemons() {
     ligero)
       cg_log_step "Aplicando gobierno de servicios para perfil 'ligero' (0 MB RAM en reposo)..."
       systemctl disable --now clamav-daemon clamav-daemon.socket clamav-clamonacc >/dev/null 2>&1 || true
+      systemctl stop clamguard-ephemeral-clamd.timer >/dev/null 2>&1 || true
+      if [[ -f "${CG_EPHEMERAL_STATE_FILE:-}" ]]; then
+        rm -f "$CG_EPHEMERAL_STATE_FILE" 2>/dev/null || true
+      fi
       if [[ "$pause_all" == "true" ]]; then
         cg_log_info "Pausa global activa: se omite el arranque de clamav-freshclam."
       else
@@ -204,6 +206,19 @@ cg_pkg_configure_systemd_units() {
     cp "${tpl_dir}/clamguard-update.timer" "${CG_SYSTEMD_DIR}/clamguard-update.timer"
     chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-update.timer"
   fi
+  if [[ -r "${tpl_dir}/clamguard-ephemeral-clamd.service.tpl" ]]; then
+    cp "${tpl_dir}/clamguard-ephemeral-clamd.service.tpl" "${CG_SYSTEMD_DIR}/clamguard-ephemeral-clamd.service"
+    chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-ephemeral-clamd.service"
+  fi
+  if [[ -r "${tpl_dir}/clamguard-ephemeral-clamd.timer" ]]; then
+    cp "${tpl_dir}/clamguard-ephemeral-clamd.timer" "${CG_SYSTEMD_DIR}/clamguard-ephemeral-clamd.timer"
+    chmod 0644 "${CG_SYSTEMD_DIR}/clamguard-ephemeral-clamd.timer"
+  fi
+  if [[ -r "${tpl_dir}/clamguard-ephemeral-sleep.sh" ]]; then
+    mkdir -p "$CG_SYSTEMD_SLEEP_DIR"
+    cp "${tpl_dir}/clamguard-ephemeral-sleep.sh" "${CG_SYSTEMD_SLEEP_DIR}/clamguard-ephemeral-clamd"
+    chmod 0755 "${CG_SYSTEMD_SLEEP_DIR}/clamguard-ephemeral-clamd"
+  fi
 
   cg_log_ok "Unidades systemd adaptativas renderizadas en ${CG_SYSTEMD_DIR} (CPUQuota=${CG_EFF_CPU_QUOTA}, Nice=${CG_EFF_NICE_LEVEL}, IOClass=${CG_EFF_IO_SCHED_CLASS})."
 }
@@ -244,7 +259,9 @@ cg_pkg_configure_udev_and_desktop() {
     nemo_tpl=""
   fi
 
-  if [[ "${CG_HW_SUPPORTS_NEMO_ACTION:-false}" == "true" && -n "$nemo_tpl" ]]; then
+  if declare -F cg_desktop_menus_install >/dev/null 2>&1; then
+    cg_desktop_menus_install
+  elif [[ "${CG_HW_SUPPORTS_NEMO_ACTION:-false}" == "true" && -n "$nemo_tpl" ]]; then
     mkdir -p "$CG_NEMO_ACTIONS_DIR"
     cp "$nemo_tpl" "${CG_NEMO_ACTIONS_DIR}/clamguard.nemo_action"
     chmod 0644 "${CG_NEMO_ACTIONS_DIR}/clamguard.nemo_action"
@@ -1070,6 +1087,11 @@ EOF
     chmod 0644 "${CG_INSTALL_SHARE_DIR}/desktop/clamguard.nemo_action"
   fi
 
+  if [[ -f "${repo_root}/desktop/clamguard-dolphin.desktop" && "${repo_root}/desktop/clamguard-dolphin.desktop" != "${CG_INSTALL_SHARE_DIR}/desktop/clamguard-dolphin.desktop" ]]; then
+    cp "${repo_root}/desktop/clamguard-dolphin.desktop" "${CG_INSTALL_SHARE_DIR}/desktop/clamguard-dolphin.desktop"
+    chmod 0644 "${CG_INSTALL_SHARE_DIR}/desktop/clamguard-dolphin.desktop"
+  fi
+
   if [[ -f "${repo_root}/desktop/clamguard-tray" ]]; then
     if [[ "${repo_root}/desktop/clamguard-tray" != "${CG_INSTALL_LIBEXEC_DIR}/clamguard-tray" ]]; then
       cp "${repo_root}/desktop/clamguard-tray" "${CG_INSTALL_LIBEXEC_DIR}/clamguard-tray"
@@ -1129,14 +1151,22 @@ EOF
   fi
 
   local build_commit="release-${CG_VERSION}"
+  local build_tag=""
   if command -v git >/dev/null 2>&1 && [[ -d "${repo_root}/.git" ]]; then
     local _gsha=""
     _gsha="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
     [[ -n "$_gsha" ]] && build_commit="$_gsha"
+  elif [[ -f "${repo_root}/BUILD_INFO" && ! -L "${repo_root}/BUILD_INFO" ]]; then
+    local _psha="" _ptag=""
+    _psha="$(awk -F= '$1=="CG_BUILD_COMMIT"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/BUILD_INFO" 2>/dev/null || true)"
+    _ptag="$(awk -F= '$1=="CG_BUILD_RELEASE_TAG"{gsub(/"/,"",$2); print $2; exit}' "${repo_root}/BUILD_INFO" 2>/dev/null || true)"
+    [[ -n "$_psha" ]] && build_commit="$_psha"
+    [[ -n "$_ptag" ]] && build_tag="$_ptag"
   fi
   cat > "$CG_BUILD_INFO_FILE" <<EOF
 CG_BUILD_VERSION="${CG_VERSION}"
 CG_BUILD_COMMIT="${build_commit}"
+CG_BUILD_RELEASE_TAG="${build_tag}"
 CG_BUILD_DATE_ISO="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 EOF
   chmod 0644 "$CG_BUILD_INFO_FILE"
@@ -1197,7 +1227,7 @@ cg_pkg_uninstall() {
 
   cg_log_step "Deteniendo timers y eliminando artefactos de Workstation-ClamGuard..."
   _cg_pkg_stop_active_trays
-  systemctl disable --now clamguard-incremental.timer clamguard-weekly.timer clamguard-update.timer >/dev/null 2>&1 || true
+  systemctl disable --now clamguard-incremental.timer clamguard-weekly.timer clamguard-update.timer clamguard-ephemeral-clamd.timer >/dev/null 2>&1 || true
   if declare -F cg_realtime_unsync_clamd_config >/dev/null 2>&1; then
     cg_realtime_unsync_clamd_config
   fi
@@ -1205,6 +1235,7 @@ cg_pkg_uninstall() {
   rm -f "${CG_INSTALL_BIN_DIR}/clamguard"
   rm -rf "$CG_INSTALL_LIB_DIR" "$CG_INSTALL_LIBEXEC_DIR" "$CG_INSTALL_SHARE_DIR"
   rm -f "${CG_SYSTEMD_DIR}"/clamguard*
+  rm -f "${CG_SYSTEMD_SLEEP_DIR}/clamguard-ephemeral-clamd"
   rm -f "${CG_FRESHCLAM_DROPIN_FILE}"
   rmdir "${CG_FRESHCLAM_DROPIN_DIR}" 2>/dev/null || true
   rm -f "${CG_TMPFILES_CONF}"
@@ -1213,7 +1244,11 @@ cg_pkg_uninstall() {
   udevadm control --reload-rules >/dev/null 2>&1 || true
   rm -f "${CG_POLKIT_DIR}/org.clamguard.policy"
   rm -f "${CG_LOGROTATE_DIR}/clamguard"
-  rm -f "${CG_NEMO_ACTIONS_DIR}/clamguard.nemo_action"
+  if declare -F cg_desktop_menus_uninstall >/dev/null 2>&1; then
+    cg_desktop_menus_uninstall
+  else
+    rm -f "${CG_NEMO_ACTIONS_DIR}/clamguard.nemo_action"
+  fi
   rm -f "${CG_APPLICATIONS_DIR}/clamguard-tray.desktop"
   rm -f "${CG_XDG_AUTOSTART_DIR}/clamguard-tray.desktop"
   rm -f "${CG_ICONS_STATUS_DIR}"/clamguard-*.svg

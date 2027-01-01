@@ -97,6 +97,311 @@ cg_about_show() {
 }
 
 # ------------------------------------------------------------------------------
+# Transporte Universal HTTPS sin git, Release-Pack y Verificación ssh-keygen -Y (ADR-022)
+# ------------------------------------------------------------------------------
+readonly CG_RELEASE_SSH_NAMESPACE="clamguard-release@workstation-clamguard"
+
+_cg_updater_use_release_channel() {
+  if [[ -n "${CG_RELEASE_BASE_URL:-}" ]]; then
+    return 0
+  fi
+  if [[ "${CG_REPO_GIT_URL:-}" =~ ^https?:// ]] || ! command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+_cg_updater_release_base_url() {
+  if [[ -n "${CG_RELEASE_BASE_URL:-}" ]]; then
+    printf '%s\n' "${CG_RELEASE_BASE_URL%/}"
+  else
+    printf '%s/releases/latest/download\n' "${CG_REPO_URL%/}"
+  fi
+}
+
+_cg_http_fetch_url() {
+  local url="${1:-}"
+  local dest="${2:-}"
+  local max_sec="${3:-10}"
+  [[ -n "$url" && -n "$dest" ]] || return 1
+
+  if [[ "$url" == file://* ]]; then
+    local local_p="${url#file://}"
+    [[ -f "$local_p" && ! -L "$local_p" ]] || return 1
+    cp -f "$local_p" "$dest" 2>/dev/null
+    return $?
+  fi
+  if [[ "$url" == /* && -f "$url" && ! -L "$url" ]]; then
+    cp -f "$url" "$dest" 2>/dev/null
+    return $?
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time "$max_sec" "$url" -o "$dest" 2>/dev/null
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" --timeout="$max_sec" "$url" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
+_cg_update_fetch_remote_release_info() {
+  local base_url tmp_rel
+  base_url="$(_cg_updater_release_base_url)"
+  tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null)" || return 1
+
+  CG_REMOTE_REL_VERSION=""
+  CG_REMOTE_REL_TAG=""
+  CG_REMOTE_REL_COMMIT=""
+  CG_REMOTE_REL_DATE_ISO=""
+  CG_REMOTE_REL_TARBALL="workstation-clamguard.tar.gz"
+
+  if ! _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" 4; then
+    rm -f "$tmp_rel" 2>/dev/null || true
+    return 1
+  fi
+
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    case "$key" in
+      CG_REL_VERSION)  CG_REMOTE_REL_VERSION="$val" ;;
+      CG_REL_TAG)      CG_REMOTE_REL_TAG="$val" ;;
+      CG_REL_COMMIT)   CG_REMOTE_REL_COMMIT="$val" ;;
+      CG_REL_DATE_ISO) CG_REMOTE_REL_DATE_ISO="$val" ;;
+      CG_REL_TARBALL)  [[ -n "$val" && "$val" =~ ^[A-Za-z0-9._-]+$ ]] && CG_REMOTE_REL_TARBALL="$val" ;;
+    esac
+  done < "$tmp_rel"
+  rm -f "$tmp_rel" 2>/dev/null || true
+
+  [[ "$CG_REMOTE_REL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || return 1
+  return 0
+}
+
+cg_update_verify_release_ssh() {
+  local sums_file="${1:-}"
+  local sig_file="${2:-}"
+  local tar_file="${3:-}"
+  local rel_file="${4:-}"
+  local pinned_signers="${5:-}"
+
+  [[ -f "$sums_file" && -f "$sig_file" && -f "$tar_file" && -f "$rel_file" ]] || return 65
+
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    cg_log_error "Verificación SSH rechazada: 'ssh-keygen' (OpenSSH) no está disponible en PATH."
+    return 65
+  fi
+
+  local signers_file="$pinned_signers"
+  if [[ -z "$signers_file" ]]; then
+    if ! signers_file="$(cg_resolve_allowed_signers_file)"; then
+      cg_log_error "Verificación SSH rechazada: no hay claves públicas activas en allowed_signers (${CG_ALLOWED_SIGNERS_ETC})."
+      return 65
+    fi
+  fi
+
+  if [[ -L "$signers_file" || ! -f "$signers_file" || ! -r "$signers_file" ]]; then
+    cg_log_error "Verificación SSH rechazada: archivo allowed_signers inválido ('${signers_file}')."
+    return 65
+  fi
+
+  if ! grep -Eqv '^[[:space:]]*(#|$)' "$signers_file" 2>/dev/null; then
+    cg_log_error "Verificación SSH rechazada: archivo allowed_signers sin claves activas ('${signers_file}')."
+    return 65
+  fi
+
+  if [[ -z "${CG_ROOT_PREFIX:-}" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+    local s_uid s_mode
+    s_uid="$(stat -c '%u' -- "$signers_file" 2>/dev/null || echo 1)"
+    s_mode="$(stat -c '%a' -- "$signers_file" 2>/dev/null || echo 777)"
+    if [[ "$s_uid" != "0" ]] || (( (8#${s_mode} & 8#0022) != 0 )); then
+      cg_log_error "Verificación SSH rechazada: permisos o propietario inseguros en '${signers_file}' (uid=${s_uid}, mode=${s_mode})."
+      return 65
+    fi
+  fi
+
+  local matched_principal=""
+  matched_principal="$(ssh-keygen -Y find-principals -s "$sig_file" -f "$signers_file" 2>/dev/null | head -n1 || true)"
+  if [[ -z "$matched_principal" ]]; then
+    local _P_COUNT="" _P_PRINCIPAL="" _P_KEY_TYPE="" _P_PUBKEY="" _P_FINGERPRINT="" _P_CANON=""
+    _cg_parse_signers_info "$signers_file" _P >/dev/null 2>&1 || true
+    matched_principal="$_P_PRINCIPAL"
+  fi
+  if [[ -z "$matched_principal" ]]; then
+    cg_log_error "Verificación SSH fallida: ningún firmante en '${signers_file}' coincide con la firma del release."
+    return 65
+  fi
+
+  if ! ssh-keygen -Y verify \
+      -f "$signers_file" \
+      -I "$matched_principal" \
+      -n "$CG_RELEASE_SSH_NAMESPACE" \
+      -s "$sig_file" < "$sums_file" >/dev/null 2>&1; then
+    cg_log_error "Verificación criptográfica SSH fallida para SHA256SUMS.sshsig contra '${signers_file}'. Actualización bloqueada."
+    return 65
+  fi
+
+  # Verificar SHA-256 exacto de RELEASE_INFO y del tarball descargado
+  local tar_name expected_tar actual_tar expected_rel actual_rel
+  tar_name="$(basename -- "$tar_file")"
+  expected_tar="$(awk -v f="$tar_name" '$2 == f { print $1; exit }' "$sums_file" 2>/dev/null || true)"
+  expected_rel="$(awk '$2 == "RELEASE_INFO" { print $1; exit }' "$sums_file" 2>/dev/null || true)"
+  actual_tar="$(sha256sum -- "$tar_file" 2>/dev/null | awk '{print $1}' || true)"
+  actual_rel="$(sha256sum -- "$rel_file" 2>/dev/null | awk '{print $1}' || true)"
+
+  if [[ ! "$expected_tar" =~ ^[0-9a-f]{64}$ || "$expected_tar" != "$actual_tar" ]]; then
+    cg_log_error "Integridad SHA-256 fallida para '${tar_name}' (esperado=${expected_tar:-ausente}, actual=${actual_tar:-error})."
+    return 65
+  fi
+  if [[ ! "$expected_rel" =~ ^[0-9a-f]{64}$ || "$expected_rel" != "$actual_rel" ]]; then
+    cg_log_error "Integridad SHA-256 fallida para 'RELEASE_INFO'."
+    return 65
+  fi
+
+  cg_log_ok "Firma SSH (${matched_principal}) e integridad SHA-256 del paquete verificadas contra '${signers_file}'."
+  return 0
+}
+
+_cg_verify_safe_tarball() {
+  local tar_file="${1:-}"
+  [[ -f "$tar_file" ]] || return 65
+  local list_out="" verb_out=""
+  list_out="$(tar -tzf "$tar_file" 2>/dev/null)" || return 65
+  [[ -n "$list_out" ]] || return 65
+
+  if printf '%s\n' "$list_out" | awk '
+    /^\// { exit 1 }
+    /(^|\/)\.\.(\/|$)/ { exit 1 }
+  '; then
+    :
+  else
+    cg_log_error "Paquete rechazado por seguridad: ruta absoluta o traversal (..) detectado en el archivo tar."
+    return 65
+  fi
+
+  verb_out="$(tar -tvzf "$tar_file" 2>/dev/null || true)"
+  if printf '%s\n' "$verb_out" | awk '
+    / -> / {
+      sub(/^.* -> /, "")
+      if ($0 ~ /^\// || $0 ~ /(^|\/)\.\.(\/|$)/) exit 1
+    }
+  '; then
+    return 0
+  fi
+  cg_log_error "Paquete rechazado por seguridad: enlace simbólico peligroso detectado en el archivo tar."
+  return 65
+}
+
+cg_release_pack() {
+  local ver="${CG_VERSION}"
+  local rel_tag=""
+  local out_dir="./dist"
+  local sign_key="${HOME:-/root}/.ssh/clamguard_signing_ed25519"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --version)  shift; ver="${1:-$CG_VERSION}" ;;
+      --tag)      shift; rel_tag="${1:-}" ;;
+      --out-dir)  shift; out_dir="${1:-./dist}" ;;
+      --sign-key) shift; sign_key="${1:-}" ;;
+      *)
+        cg_log_error "Opción no reconocida para 'release-pack': $1"
+        return 64
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$rel_tag" ]] || rel_tag="v${ver}"
+
+  if ! command -v tar >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+    cg_log_error "release-pack requiere tar, sha256sum y ssh-keygen (OpenSSH)."
+    return 1
+  fi
+  if [[ -z "$sign_key" || ! -r "$sign_key" || -L "$sign_key" ]]; then
+    cg_log_error "Clave privada SSH de firma no encontrada o ilegible: '${sign_key}'. Pasa --sign-key <RUTA>."
+    return 1
+  fi
+
+  local repo_root
+  repo_root="$(cg_repo_root)"
+  local commit_sha="release-${ver}"
+  if command -v git >/dev/null 2>&1 && [[ -d "${repo_root}/.git" ]]; then
+    local _gsha=""
+    _gsha="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
+    [[ -n "$_gsha" ]] && commit_sha="$_gsha"
+  fi
+  local now_iso
+  now_iso="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+  mkdir -p "$out_dir"
+  local abs_out
+  abs_out="$(cd "$out_dir" && pwd -P)"
+
+  local pack_stage=""
+  pack_stage="$(mktemp -d "${TMPDIR:-/tmp}/cg_relpack.XXXXXX")"
+  local pkg_dir="${pack_stage}/Workstation-ClamGuard"
+  mkdir -p "$pkg_dir"
+
+  # Copiar EXCLUSIVAMENTE artefactos productivos (Firewall estricto: jamás .git, .dev_cache ni .agents)
+  local item
+  for item in bin lib etc desktop plugins.d tests LICENSE README.md .gitignore .gitattributes; do
+    if [[ -e "${repo_root}/${item}" ]]; then
+      cp -a "${repo_root}/${item}" "${pkg_dir}/${item}"
+    fi
+  done
+  find "$pkg_dir" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+  rm -rf "${pkg_dir}/.git" "${pkg_dir}/.dev_cache" "${pkg_dir}/.agents" 2>/dev/null || true
+
+  cat > "${pkg_dir}/BUILD_INFO" <<EOF
+CG_BUILD_VERSION="${ver}"
+CG_BUILD_COMMIT="${commit_sha}"
+CG_BUILD_RELEASE_TAG="${rel_tag}"
+CG_BUILD_DATE_ISO="${now_iso}"
+EOF
+  chmod 0644 "${pkg_dir}/BUILD_INFO"
+
+  local tar_name="workstation-clamguard.tar.gz"
+  tar -czf "${abs_out}/${tar_name}" -C "$pack_stage" Workstation-ClamGuard
+  rm -rf "$pack_stage"
+
+  cat > "${abs_out}/RELEASE_INFO" <<EOF
+CG_REL_VERSION="${ver}"
+CG_REL_TAG="${rel_tag}"
+CG_REL_COMMIT="${commit_sha}"
+CG_REL_DATE_ISO="${now_iso}"
+CG_REL_TARBALL="${tar_name}"
+EOF
+  chmod 0644 "${abs_out}/RELEASE_INFO"
+
+  (
+    cd "$abs_out"
+    sha256sum RELEASE_INFO "$tar_name" > SHA256SUMS
+  )
+  chmod 0644 "${abs_out}/SHA256SUMS"
+
+  rm -f "${abs_out}/SHA256SUMS.sig" "${abs_out}/SHA256SUMS.sshsig"
+  if ! ssh-keygen -Y sign -f "$sign_key" -n "$CG_RELEASE_SSH_NAMESPACE" "${abs_out}/SHA256SUMS" >/dev/null 2>&1; then
+    cg_log_error "Fallo al firmar SHA256SUMS con ssh-keygen -Y sign."
+    return 1
+  fi
+  mv -f "${abs_out}/SHA256SUMS.sig" "${abs_out}/SHA256SUMS.sshsig"
+  chmod 0644 "${abs_out}/SHA256SUMS.sshsig"
+
+  cg_log_ok "Release empaquetado y firmado en ${abs_out} (tag=${rel_tag}, commit=$(cg_format_short_commit "$commit_sha")):"
+  printf '  - %s\n  - %s\n  - %s\n  - %s\n' \
+    "${abs_out}/${tar_name}" "${abs_out}/RELEASE_INFO" "${abs_out}/SHA256SUMS" "${abs_out}/SHA256SUMS.sshsig"
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # Verificación criptográfica SSH nativa (allowed_signers) — ADR-017 / ADR-021
 # ------------------------------------------------------------------------------
 cg_resolve_allowed_signers_file() {
@@ -567,6 +872,13 @@ EOF
 }
 
 _cg_update_ls_remote_fast() {
+  if _cg_updater_use_release_channel; then
+    if _cg_update_fetch_remote_release_info; then
+      printf '%s\n' "$CG_REMOTE_REL_COMMIT"
+      return 0
+    fi
+    return 1
+  fi
   command -v git >/dev/null 2>&1 || return 1
   local remote_line=""
   if command -v timeout >/dev/null 2>&1; then
@@ -644,7 +956,7 @@ cg_update_check() {
   fi
 
   if [[ -z "$remote_commit" ]]; then
-    if ! command -v git >/dev/null 2>&1; then
+    if ! _cg_updater_use_release_channel && ! command -v git >/dev/null 2>&1; then
       if [[ "$json_mode" == "true" ]]; then
         printf '{"ok": false, "error": "git no está instalado en el sistema."}\n'
       else
@@ -655,10 +967,10 @@ cg_update_check() {
 
     if ! remote_commit="$(_cg_update_ls_remote_fast)"; then
       if [[ "$json_mode" == "true" ]]; then
-        printf '{"ok": false, "error": "No se pudo consultar el repositorio remoto (%s).", "repo_url": "%s"}\n' \
-          "$(cg_json_escape "$CG_REPO_GIT_URL")" "$(cg_json_escape "$CG_REPO_URL")"
+        printf '{"ok": false, "error": "No se pudo consultar el canal de lanzamientos (%s).", "repo_url": "%s"}\n' \
+          "$(cg_json_escape "$(_cg_updater_release_base_url)")" "$(cg_json_escape "$CG_REPO_URL")"
       else
-        cg_log_error "No se pudo consultar el repositorio remoto (${CG_REPO_GIT_URL}). Verifica tu conexión a Internet."
+        cg_log_error "No se pudo consultar el canal de lanzamientos (${CG_REPO_URL}). Verifica tu conexión a Internet."
       fi
       return 1
     fi
@@ -750,7 +1062,10 @@ cg_update_apply() {
     cg_require_root "update" || return 1
   fi
 
-  if ! command -v git >/dev/null 2>&1; then
+  local use_release_ch="false"
+  if _cg_updater_use_release_channel; then
+    use_release_ch="true"
+  elif ! command -v git >/dev/null 2>&1; then
     cg_log_error "No se encontró 'git' en PATH para actualizar Workstation-ClamGuard."
     return 1
   fi
@@ -761,7 +1076,7 @@ cg_update_apply() {
   cg_load_config
   cg_ensure_safe_run_dir || return $?
 
-  # Pin de raíz de confianza en el host ANTES de clonar (nunca usar allowed_signers del staging)
+  # Pin de raíz de confianza en el host ANTES de descargar (nunca usar allowed_signers del staging)
   local pinned_signers=""
   if [[ "$allow_unsigned" != "true" ]]; then
     if ! command -v ssh-keygen >/dev/null 2>&1; then
@@ -802,29 +1117,114 @@ cg_update_apply() {
   fi
   chmod 0700 "$stage_dir" 2>/dev/null || true
 
-  cg_log_step "Descargando última versión de ${CG_APP_NAME} desde ${CG_REPO_GIT_URL} (${CG_REPO_BRANCH})..."
-  [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando repositorio…"
+  if [[ "$use_release_ch" == "true" ]]; then
+    local base_url dl_dir tar_name="workstation-clamguard.tar.gz"
+    base_url="$(_cg_updater_release_base_url)"
+    dl_dir="${stage_dir}/dl"
+    mkdir -p "$dl_dir"
 
-  if ! GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "${stage_dir}/repo" >/dev/null 2>&1; then
-    rm -rf "$stage_dir"
-    [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
-    exec {lock_fd}>&-
-    cg_log_error "Error al clonar el repositorio remoto (${CG_REPO_GIT_URL})."
-    return 1
-  fi
+    cg_log_step "Descargando paquete de lanzamiento HTTPS desde ${base_url} (sin git)..."
+    [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando paquete HTTPS…"
 
-  # Verificación criptográfica SSH fail-closed contra allowed_signers anclado en el host (ADR-017/ADR-021)
-  if [[ "$allow_unsigned" != "true" ]]; then
-    local sig_rc=0
-    cg_update_verify_commit_ssh "${stage_dir}/repo" "$pinned_signers" || sig_rc=$?
-    if (( sig_rc != 0 )); then
+    if ! _cg_http_fetch_url "${base_url}/RELEASE_INFO" "${dl_dir}/RELEASE_INFO" 10; then
       rm -rf "$stage_dir"
-      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
       exec {lock_fd}>&-
-      return "$sig_rc"
+      cg_log_error "No se pudo descargar RELEASE_INFO desde ${base_url}."
+      return 1
+    fi
+
+    local rel_tar_val=""
+    rel_tar_val="$(awk -F= '$1=="CG_REL_TARBALL"{gsub(/"/,"",$2); print $2; exit}' "${dl_dir}/RELEASE_INFO" 2>/dev/null || true)"
+    [[ -n "$rel_tar_val" && "$rel_tar_val" =~ ^[A-Za-z0-9._-]+$ ]] && tar_name="$rel_tar_val"
+
+    if ! _cg_http_fetch_url "${base_url}/${tar_name}" "${dl_dir}/${tar_name}" 60; then
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+      exec {lock_fd}>&-
+      cg_log_error "No se pudo descargar el paquete ${tar_name} desde ${base_url}."
+      return 1
+    fi
+
+    if [[ "$allow_unsigned" != "true" ]]; then
+      if ! _cg_http_fetch_url "${base_url}/SHA256SUMS" "${dl_dir}/SHA256SUMS" 10 \
+         || ! _cg_http_fetch_url "${base_url}/SHA256SUMS.sshsig" "${dl_dir}/SHA256SUMS.sshsig" 10; then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+        exec {lock_fd}>&-
+        cg_log_error "Faltan SHA256SUMS o SHA256SUMS.sshsig en ${base_url}; actualización bloqueada (fail-closed)."
+        return 65
+      fi
+
+      local sig_rc=0
+      cg_update_verify_release_ssh \
+        "${dl_dir}/SHA256SUMS" "${dl_dir}/SHA256SUMS.sshsig" \
+        "${dl_dir}/${tar_name}" "${dl_dir}/RELEASE_INFO" "$pinned_signers" || sig_rc=$?
+      if (( sig_rc != 0 )); then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+        exec {lock_fd}>&-
+        return "$sig_rc"
+      fi
+    else
+      cg_log_warn "Actualización HTTPS aplicada con --allow-unsigned por confirmación explícita del administrador."
+    fi
+
+    local tar_rc=0
+    _cg_verify_safe_tarball "${dl_dir}/${tar_name}" || tar_rc=$?
+    if (( tar_rc != 0 )); then
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+      exec {lock_fd}>&-
+      return "$tar_rc"
+    fi
+
+    local extract_dir="${stage_dir}/extract"
+    mkdir -p "$extract_dir"
+    if ! tar --no-same-owner --no-same-permissions -xzf "${dl_dir}/${tar_name}" -C "$extract_dir" 2>/dev/null; then
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+      exec {lock_fd}>&-
+      cg_log_error "Error al extraer el paquete ${tar_name}."
+      return 1
+    fi
+
+    if [[ -d "${extract_dir}/Workstation-ClamGuard" ]]; then
+      mv "${extract_dir}/Workstation-ClamGuard" "${stage_dir}/repo"
+    else
+      local first_dir=""
+      first_dir="$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n1 || true)"
+      if [[ -n "$first_dir" && -x "${first_dir}/bin/clamguard" ]]; then
+        mv "$first_dir" "${stage_dir}/repo"
+      else
+        mv "$extract_dir" "${stage_dir}/repo"
+      fi
     fi
   else
-    cg_log_warn "Actualización aplicada con --allow-unsigned por confirmación explícita del administrador."
+    cg_log_step "Descargando última versión de ${CG_APP_NAME} desde ${CG_REPO_GIT_URL} (${CG_REPO_BRANCH})..."
+    [[ -n "$upd_job_id" ]] && cg_job_update "$upd_job_id" --current 1 --phase "Descargando repositorio…"
+
+    if ! GIT_TERMINAL_PROMPT=0 git clone --depth 1 --single-branch --no-tags --branch "$CG_REPO_BRANCH" "$CG_REPO_GIT_URL" "${stage_dir}/repo" >/dev/null 2>&1; then
+      rm -rf "$stage_dir"
+      [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "error"
+      exec {lock_fd}>&-
+      cg_log_error "Error al clonar el repositorio remoto (${CG_REPO_GIT_URL})."
+      return 1
+    fi
+
+    # Verificación criptográfica SSH fail-closed contra allowed_signers anclado en el host (ADR-017/ADR-021)
+    if [[ "$allow_unsigned" != "true" ]]; then
+      local sig_rc=0
+      cg_update_verify_commit_ssh "${stage_dir}/repo" "$pinned_signers" || sig_rc=$?
+      if (( sig_rc != 0 )); then
+        rm -rf "$stage_dir"
+        [[ -n "$upd_job_id" ]] && cg_job_finish "$upd_job_id" "1" "0" "signature_unverified"
+        exec {lock_fd}>&-
+        return "$sig_rc"
+      fi
+    else
+      cg_log_warn "Actualización aplicada con --allow-unsigned por confirmación explícita del administrador."
+    fi
   fi
 
   # Validación de integridad y sintaxis antes de tocar la instalación activa

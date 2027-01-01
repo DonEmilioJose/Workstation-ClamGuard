@@ -491,10 +491,27 @@ cg_usb_scan() {
 
   local files_total engine_filelist
   files_total="$(wc -l < "$filelist" | tr -d ' ')"
-  engine_filelist="$(cg_prepare_engine_filelist "$filelist")" || { rm -f "$filelist" "$out_tmp" "$count_tmp" "${count_tmp}.done"; cg_job_finish "$job_id" "0" "0" "error"; return 28; }
 
-  # Ejecutar motor confinado en streaming con watchdog de desmontaje, pausa SIGSTOP y cancelación
-  cg_spawn_clamscan_engine "$out_tmp" "$count_tmp" --no-summary --max-filesize="${usb_max_mb}M" --file-list="$engine_filelist"
+  local use_clamd_usb="false"
+  local used_ephemeral_usb="false"
+  if [[ "${CG_EFF_PROFILE:-ligero}" == "realtime" ]] && command -v clamdscan >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]]; then
+      use_clamd_usb="true"
+    fi
+  elif [[ "${CG_EFF_PROFILE:-ligero}" == "ligero" ]] && declare -F cg_ephemeral_clamd_ensure >/dev/null 2>&1; then
+    if cg_ephemeral_clamd_ensure "$job_id"; then
+      use_clamd_usb="true"
+      used_ephemeral_usb="true"
+    fi
+  fi
+
+  engine_filelist="$filelist"
+  if [[ "$use_clamd_usb" == "true" ]]; then
+    cg_spawn_clamdscan_engine "$out_tmp" "$count_tmp" --fdpass --no-summary --file-list="$filelist"
+  else
+    engine_filelist="$(cg_prepare_engine_filelist "$filelist")" || { rm -f "$filelist" "$out_tmp" "$count_tmp" "${count_tmp}.done"; cg_job_finish "$job_id" "0" "0" "error"; return 28; }
+    cg_spawn_clamscan_engine "$out_tmp" "$count_tmp" --no-summary --max-filesize="${usb_max_mb}M" --file-list="$engine_filelist"
+  fi
   local clam_pid="$CG_SPAWNED_ENGINE_PID"
   local clam_starttime
   clam_starttime="$(_cg_job_proc_starttime "$clam_pid")"
@@ -548,6 +565,9 @@ cg_usb_scan() {
   local clam_rc=0
   wait "$clam_pid" 2>/dev/null || clam_rc=$?
   cg_wait_engine_stream_flush "$count_tmp"
+  if [[ "$used_ephemeral_usb" == "true" ]] && (( clam_rc < 2 )) && declare -F cg_ephemeral_clamd_touch >/dev/null 2>&1; then
+    cg_ephemeral_clamd_touch "$job_id" || true
+  fi
   [[ "$engine_filelist" != "$filelist" ]] && rm -f "$engine_filelist"
 
   if [[ "$aborted_by_pause_timeout" == "true" ]]; then

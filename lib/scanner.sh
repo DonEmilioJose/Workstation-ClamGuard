@@ -51,6 +51,10 @@ if [[ -z "${_CG_PATHS_EXCLUSIONS_LOADED:-}" ]]; then
   # shellcheck source=lib/paths_exclusions.sh
   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/paths_exclusions.sh"
 fi
+if [[ -z "${_CG_EPHEMERAL_CLAMD_LOADED:-}" && -f "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ephemeral_clamd.sh" ]]; then
+  # shellcheck source=lib/ephemeral_clamd.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ephemeral_clamd.sh"
+fi
 
 # ------------------------------------------------------------------------------
 # Helpers de targets, exclusiones y construcción segura de lista de archivos
@@ -486,9 +490,15 @@ _cg_scanner_run_filelist() {
 
   local max_mb="${CG_MAX_FILE_SIZE_MB:-200}"
   local use_clamd="false"
+  local used_ephemeral="false"
   if [[ "${CG_EFF_PROFILE:-ligero}" == "realtime" ]] && command -v clamdscan >/dev/null 2>&1; then
     if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]]; then
       use_clamd="true"
+    fi
+  elif [[ "${CG_EFF_PROFILE:-ligero}" == "ligero" ]] && declare -F cg_ephemeral_clamd_ensure >/dev/null 2>&1; then
+    if cg_ephemeral_clamd_ensure "$job_id"; then
+      use_clamd="true"
+      used_ephemeral="true"
     fi
   fi
 
@@ -505,6 +515,9 @@ _cg_scanner_run_filelist() {
     _cg_scanner_wait_engine "$job_id" "$clam_pid" "$count_tmp" "$CG_LAST_SCAN_FILES_COUNT" "$poll_sec" "$scan_type"
     wait "$clam_pid" 2>/dev/null || clam_rc=$?
     cg_wait_engine_stream_flush "$count_tmp"
+    if [[ "$used_ephemeral" == "true" ]] && (( clam_rc < 2 )) && declare -F cg_ephemeral_clamd_touch >/dev/null 2>&1; then
+      cg_ephemeral_clamd_touch "$job_id" || true
+    fi
     if (( clam_rc >= 2 )) && [[ -z "$CG_WAIT_ABORT_REASON" ]] && command -v clamscan >/dev/null 2>&1; then
       cg_log_warn "clamdscan devolvió código ${clam_rc}; degradando a clamscan local."
       clam_rc=0
@@ -1720,9 +1733,15 @@ cg_self_test() {
   printf '%s\n' "$test_file" > "$st_fl"
 
   local use_clamd="false"
+  local used_ephemeral="false"
   if [[ "${CG_EFF_PROFILE:-ligero}" == "realtime" ]] && command -v clamdscan >/dev/null 2>&1; then
     if command -v systemctl >/dev/null 2>&1 && [[ "$(systemctl is-active clamav-daemon 2>/dev/null || true)" == "active" ]]; then
       use_clamd="true"
+    fi
+  elif [[ "${CG_EFF_PROFILE:-ligero}" == "ligero" ]] && declare -F cg_ephemeral_clamd_ensure >/dev/null 2>&1; then
+    if cg_ephemeral_clamd_ensure "$st_job_id"; then
+      use_clamd="true"
+      used_ephemeral="true"
     fi
   fi
 
@@ -1733,6 +1752,9 @@ cg_self_test() {
     _cg_scanner_wait_engine "$st_job_id" "$clam_pid" "$st_cnt" "4" "$poll_sec" "self-test"
     wait "$clam_pid" 2>/dev/null || scan_rc=$?
     cg_wait_engine_stream_flush "$st_cnt"
+    if [[ "$used_ephemeral" == "true" ]] && (( scan_rc < 2 )) && declare -F cg_ephemeral_clamd_touch >/dev/null 2>&1; then
+      cg_ephemeral_clamd_touch "$st_job_id" || true
+    fi
     if (( scan_rc >= 2 )) && [[ -z "$CG_WAIT_ABORT_REASON" ]] && command -v clamscan >/dev/null 2>&1; then
       scan_rc=0
       : > "$st_out"

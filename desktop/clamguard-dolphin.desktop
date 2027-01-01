@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+MimeType=all/all;inode/directory;
+Actions=ClamGuardScan;
+Icon=clamguard-active
+
+[Desktop Action ClamGuardScan]
+Name=Scan with Workstation-ClamGuard
+Name[es]=Escanear con Workstation-ClamGuard
+Icon=clamguard-active
+Exec=/usr/local/bin/clamguard scan path %F

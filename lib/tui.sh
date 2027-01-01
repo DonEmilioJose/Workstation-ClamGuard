@@ -54,11 +54,19 @@ _cg_tui_header() {
     printf '  Escaneos: Inc=%s | Semanal=%s | Sistema(/)=%s\n' \
       "${CG_MS_INCREMENTAL_TS:-never}" "${CG_MS_FULL_TS:-never}" "${CG_MS_SYSTEM_TS:-never}"
   fi
+  if declare -F cg_ephemeral_clamd_query >/dev/null 2>&1; then
+    cg_ephemeral_clamd_query
+    if [[ "${CG_EPH_EFFECTIVE_ACTIVE:-false}" == "true" ]]; then
+      local _eph_m=$(( (CG_EPH_IDLE_REMAINING_SEC + 59) / 60 ))
+      printf '  %sCaché RAM:%s Motor clamd efímero activo (restan ~%sm antes de liberar RAM)\n' \
+        "${CG_CLR_GREEN}" "${CG_CLR_RESET}" "$_eph_m"
+    fi
+  fi
   if declare -F cg_update_cache_read >/dev/null 2>&1; then
     cg_update_cache_read
     if [[ "${CG_UPD_AVAILABLE:-false}" == "true" ]]; then
       printf '  %s[!] Actualización disponible: %s -> %s (Opción 13 para instalar en 1 paso)%s\n' \
-        "${CG_CLR_YELLOW}" "${CG_BUILD_COMMIT:0:12}" "${CG_UPD_REMOTE_COMMIT:0:12}" "${CG_CLR_RESET}"
+        "${CG_CLR_YELLOW}" "$(cg_format_short_commit "$CG_BUILD_COMMIT")" "$(cg_format_short_commit "$CG_UPD_REMOTE_COMMIT")" "${CG_CLR_RESET}"
     fi
     if [[ "${CG_AUTO_UPDATE_MODE:-notify}" != "manual" && "${_CG_TUI_BG_UPD_CHECKED:-0}" != "1" ]]; then
       if ! cg_update_cache_is_fresh; then

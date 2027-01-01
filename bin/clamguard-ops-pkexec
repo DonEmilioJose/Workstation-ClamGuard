@@ -46,7 +46,7 @@ fi
 # Invariante 2: Sanitización estricta de argumentos (sin metacaracteres ni '..')
 # ------------------------------------------------------------------------------
 if [[ $# -lt 1 ]]; then
-  printf '[❌] Uso: clamguard-ops-pkexec <signatures-update|fangfrisch-sync|self-test|self-update-signed|pause-resume|quarantine-list|quarantine-verify|quarantine-restore|quarantine-delete|quarantine-isolate-verified|scan-incremental|scan-full|scan-path|scan-usb|scan-device|scan-system|job-pause|job-resume|job-cancel> [ARGS]\n' >&2
+  printf '[❌] Uso: clamguard-ops-pkexec <signatures-update|fangfrisch-sync|self-test|self-update-signed|ephemeral-clamd-ensure|pause-resume|quarantine-list|quarantine-verify|quarantine-restore|quarantine-delete|quarantine-isolate-verified|scan-incremental|scan-full|scan-path|scan-usb|scan-device|scan-system|job-pause|job-resume|job-cancel> [ARGS]\n' >&2
   exit 64
 fi
 
@@ -102,6 +102,10 @@ source "${CG_LIB_DIR}/pause.sh"
 source "${CG_LIB_DIR}/whitelist.sh"
 # shellcheck source=lib/paths_exclusions.sh
 source "${CG_LIB_DIR}/paths_exclusions.sh"
+# shellcheck source=lib/ephemeral_clamd.sh
+[[ -f "${CG_LIB_DIR}/ephemeral_clamd.sh" ]] && source "${CG_LIB_DIR}/ephemeral_clamd.sh"
+# shellcheck source=lib/desktop_menus.sh
+[[ -f "${CG_LIB_DIR}/desktop_menus.sh" ]] && source "${CG_LIB_DIR}/desktop_menus.sh"
 # shellcheck source=lib/scanner.sh
 source "${CG_LIB_DIR}/scanner.sh"
 # shellcheck source=lib/usb_guard.sh
@@ -145,6 +149,11 @@ case "$ACTION" in
   self-update-signed)
     [[ $# -eq 0 ]] || { cg_log_error "Uso: self-update-signed (no admite argumentos)"; exit 64; }
     cg_update_apply --require-signed
+    ;;
+
+  ephemeral-clamd-ensure)
+    [[ $# -eq 0 ]] || { cg_log_error "Uso: ephemeral-clamd-ensure (no admite argumentos)"; exit 64; }
+    cg_ephemeral_clamd_ensure
     ;;
 
   pause-resume)

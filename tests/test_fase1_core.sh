@@ -315,9 +315,14 @@ fi
 CG_ROOT_PREFIX="$SB5" CG_ALLOW_NONROOT_SANDBOX=1 MOCK_NPROC=4 XDG_CURRENT_DESKTOP="X-Cinnamon" \
   "$CLI" install --profile ligero --role dev --yes >/dev/null
 
-for pkg in clamav clamav-freshclam clamav-daemon clamdscan libclamunrar clamtk fangfrisch clamav-testfiles; do
+for pkg in clamav clamav-freshclam clamav-daemon clamdscan libclamunrar fangfrisch clamav-testfiles; do
   assert_file_contains "${MOCK_LOG_DIR}/apt-get.log" "$pkg" "APT instala paquete '${pkg}'"
 done
+if grep -Fq "clamtk" "${MOCK_LOG_DIR}/apt-get.log"; then
+  fail "APT no debe instalar clamtk (ADR-022)"
+else
+  pass "APT omite clamtk (ADR-022)"
+fi
 
 assert_file_contains "${MOCK_LOG_DIR}/systemctl.log" "disable --now clamav-daemon clamav-daemon.socket clamav-clamonacc" \
   "Post-APT ligero detiene y deshabilita clamav-daemon, socket y clamav-clamonacc"

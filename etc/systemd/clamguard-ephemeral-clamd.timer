@@ -1,0 +1,8 @@
+[Unit]
+Description=Workstation-ClamGuard — Temporizador Watchdog Worker clamd Efímero (60 s, auto-detenido en reposo)
+
+[Timer]
+OnActiveSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=clamguard-ephemeral-clamd.service

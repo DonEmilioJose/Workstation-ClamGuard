@@ -52,6 +52,10 @@ source "${CG_LIB_DIR}/pause.sh"
 source "${CG_LIB_DIR}/whitelist.sh"
 # shellcheck source=lib/paths_exclusions.sh
 source "${CG_LIB_DIR}/paths_exclusions.sh"
+# shellcheck source=lib/ephemeral_clamd.sh
+[[ -f "${CG_LIB_DIR}/ephemeral_clamd.sh" ]] && source "${CG_LIB_DIR}/ephemeral_clamd.sh"
+# shellcheck source=lib/desktop_menus.sh
+[[ -f "${CG_LIB_DIR}/desktop_menus.sh" ]] && source "${CG_LIB_DIR}/desktop_menus.sh"
 # shellcheck source=lib/scanner.sh
 source "${CG_LIB_DIR}/scanner.sh"
 # shellcheck source=lib/usb_guard.sh
@@ -120,7 +124,13 @@ Subcomandos disponibles:
       Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
 
   update [--check [--cached]|--refresh-cache [--quiet]|--verify-key|--apply|--cron|--mode <notify|unattended|manual>] [--allow-unsigned] [--json]
-      Comprueba con caché TTL ultraligera, verifica la llave pública oficial o aplica actualizaciones firmadas SSH sin contraseña.
+      Comprueba con caché TTL ultraligera, verifica la llave pública oficial o aplica actualizaciones HTTPS firmadas SSH sin contraseña ni git.
+
+  release-pack [--version X.Y.Z] [--tag vX.Y.Z] [--out-dir DIR] [--sign-key PATH]
+      (Desarrollador) Empaqueta y firma con OpenSSH (-Y sign) los artefactos para GitHub Releases (.tar.gz, RELEASE_INFO, SHA256SUMS, SHA256SUMS.sshsig).
+
+  ephemeral-clamd <ensure|touch|watchdog|stop|status [--json]>
+      Gestiona el worker clamd efímero bajo demanda del Perfil Ligero (caché RAM 10 min con liberación automática 0 MB).
 
   about [--json]
       Muestra versión, licencia GPL-2.0-or-later, créditos y aviso legal de marcas (sin root).
@@ -291,6 +301,9 @@ cg_cmd_status() {
   cg_activity_read
   cg_threats_query_summary
   cg_update_cache_read
+  if declare -F cg_ephemeral_clamd_query >/dev/null 2>&1; then
+    cg_ephemeral_clamd_query
+  fi
   local last_scan
   last_scan="$(cg_query_last_scan)"
 
@@ -395,6 +408,13 @@ cg_cmd_status() {
     printf '    "remote_commit": "%s",\n' "$(cg_json_escape "${CG_UPD_REMOTE_COMMIT:-}")"
     printf '    "checked_epoch": %s,\n' "${CG_UPD_CHECKED_EPOCH:-0}"
     printf '    "ssh_signers_configured": %s\n' "$(cg_json_bool "${CG_UPD_SIGNERS_OK:-false}")"
+    printf '  },\n'
+    printf '  "ephemeral_clamd": {\n'
+    printf '    "enabled": %s,\n' "$(cg_json_bool "${CG_EPHEMERAL_CLAMD_ENABLED:-true}")"
+    printf '    "active": %s,\n' "$(cg_json_bool "${CG_EPH_EFFECTIVE_ACTIVE:-false}")"
+    printf '    "idle_remaining_sec": %s,\n' "${CG_EPH_IDLE_REMAINING_SEC:-0}"
+    printf '    "idle_limit_min": %s,\n' "${CG_EPH_IDLE_LIMIT_MIN:-10}"
+    printf '    "reason": "%s"\n' "$(cg_json_escape "${CG_EPH_REASON:-idle}")"
     printf '  },\n'
     printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
     printf '}\n'
@@ -1317,6 +1337,24 @@ main() {
       ;;
     update)
       cg_cmd_update "$@"
+      ;;
+    release-pack)
+      cg_release_pack "$@"
+      ;;
+    ephemeral-clamd)
+      local _eph_sub="${1:-status}"
+      shift || true
+      case "$_eph_sub" in
+        ensure)   cg_ephemeral_clamd_ensure "$@" ;;
+        touch)    cg_ephemeral_clamd_touch "$@" ;;
+        watchdog) cg_ephemeral_clamd_watchdog "$@" ;;
+        stop)     cg_ephemeral_clamd_stop "$@" ;;
+        status)   cg_ephemeral_clamd_status "$@" ;;
+        *)
+          cg_log_error "Uso: clamguard ephemeral-clamd <ensure|touch|watchdog|stop|status [--json]>"
+          return 64
+          ;;
+      esac
       ;;
     tui)
       cg_tui_main "$@"

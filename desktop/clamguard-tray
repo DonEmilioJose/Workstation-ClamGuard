@@ -167,6 +167,7 @@ class GuardPaths:
         self.activity_file = self.run_dir / "activity.state"
         self.pause_runtime_file = self.run_dir / "pause.state"
         self.update_cache_file = self.run_dir / "update-check.state"
+        self.ephemeral_state_file = self.run_dir / "ephemeral-clamd.state"
 
         self.state_dir = Path(f"{prefix}/var/lib/clamguard")
         self.history_file = self.state_dir / "history.tsv"
@@ -1507,6 +1508,7 @@ class StateManager:
             "profile": prof,
             "role": role,
             "signatures": sigs,
+            "ephemeral_clamd": base.get("ephemeral_clamd", {"enabled": True, "active": False, "idle_remaining_sec": 0, "idle_limit_min": 10}),
             "milestones": base.get("milestones", {}),
             "quarantine": quar,
             "paths": paths_info,
@@ -2697,8 +2699,13 @@ class ControlCenterWindow:
         role = snap.get("role", {}).get("active", "desconocido")
         sigs = snap.get("signatures", {})
         sig_txt = format_signatures_summary(sigs, include_limit=True)
+        eph = snap.get("ephemeral_clamd", {})
+        prof_disp = prof
+        if prof == "ligero" and eph.get("active"):
+            rem_min = max(1, (int(eph.get("idle_remaining_sec", 0)) + 59) // 60)
+            prof_disp = f"{prof} (caché RAM · {rem_min}m)"
         self.lbl_state_sub.set_text(
-            f"Perfil activo: {prof}   |   Rol: {role}   |   Firmas: {sig_txt}"
+            f"Perfil activo: {prof_disp}   |   Rol: {role}   |   Firmas: {sig_txt}"
         )
         self.btn_ack_threat.set_visible(state == "threat")
 
