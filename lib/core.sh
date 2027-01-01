@@ -326,6 +326,16 @@ cg_sanitize_error_msg() {
   ' | sed -e 's/[[:space:]]*$//' | awk 'NF{p=1} p'
 }
 
+cg_format_short_commit() {
+  local raw="${1:-unknown}"
+  [[ -n "$raw" ]] || raw="unknown"
+  if [[ "$raw" =~ ^[0-9a-fA-F]{13,}$ ]]; then
+    printf '%s\n' "${raw:0:12}"
+  else
+    printf '%s\n' "$raw"
+  fi
+}
+
 cg_recommend_github_issue() {
   local action_label="${1:-operación}"
   local rc="${2:-1}"
@@ -339,7 +349,7 @@ cg_recommend_github_issue() {
     b_ver="$(awk -F= '$1=="CG_BUILD_VERSION"{gsub(/"/,"",$2); print $2; exit}' "$CG_BUILD_INFO_FILE" 2>/dev/null || true)"
     b_com="$(awk -F= '$1=="CG_BUILD_COMMIT"{gsub(/"/,"",$2); print $2; exit}' "$CG_BUILD_INFO_FILE" 2>/dev/null || true)"
     [[ -n "$b_ver" ]] && ver="$b_ver"
-    [[ -n "$b_com" ]] && commit="${b_com:0:12}"
+    [[ -n "$b_com" ]] && commit="$(cg_format_short_commit "$b_com")"
   fi
 
   local detail_one=""

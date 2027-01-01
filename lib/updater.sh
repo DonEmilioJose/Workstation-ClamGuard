@@ -65,7 +65,8 @@ cg_about_show() {
   done
 
   cg_read_build_info
-  local short_commit="${CG_BUILD_COMMIT:0:12}"
+  local short_commit
+  short_commit="$(cg_format_short_commit "$CG_BUILD_COMMIT")"
   local notice="Workstation-ClamGuard es un proyecto independiente de código abierto y no está afiliado, patrocinado ni respaldado oficialmente por Cisco Systems, Inc. ni por Cisco Talos. ClamAV® es una marca registrada de Cisco Systems, Inc."
 
   if [[ "$json_mode" == "true" ]]; then
@@ -698,9 +699,9 @@ cg_update_check() {
   fi
 
   if [[ "$update_avail" == "false" ]]; then
-    cg_log_ok "${CG_APP_NAME} v${CG_BUILD_VERSION} está al día (commit ${CG_BUILD_COMMIT:0:12})."
+    cg_log_ok "${CG_APP_NAME} v${CG_BUILD_VERSION} está al día (commit $(cg_format_short_commit "$CG_BUILD_COMMIT"))."
   else
-    cg_log_warn "Actualización disponible en ${CG_REPO_URL} (local=${CG_BUILD_COMMIT:0:12}, remoto=${remote_commit:0:12})."
+    cg_log_warn "Actualización disponible en ${CG_REPO_URL} (local=$(cg_format_short_commit "$CG_BUILD_COMMIT"), remoto=$(cg_format_short_commit "$remote_commit"))."
     cg_log_info "Ejecuta 'clamguard update' para descargar, validar e instalar la nueva versión."
   fi
   return 0
@@ -906,7 +907,7 @@ cg_update_apply() {
   if declare -F cg_notify_send >/dev/null 2>&1; then
     cg_notify_send "normal" "info" \
       "Workstation-ClamGuard actualizado" \
-      "Versión activa: v${CG_BUILD_VERSION} (${CG_BUILD_COMMIT:0:12})." || true
+      "Versión activa: v${CG_BUILD_VERSION} ($(cg_format_short_commit "$CG_BUILD_COMMIT"))." || true
   fi
 
   cg_log_ok "${CG_APP_NAME} actualizado correctamente desde ${CG_REPO_URL}." 2>/dev/null || true
@@ -1027,7 +1028,7 @@ cg_update_cron_run() {
       if declare -F cg_notify_send >/dev/null 2>&1; then
         cg_notify_send "normal" "info" \
           "Actualización disponible de Workstation-ClamGuard" \
-          "Nueva compilación (${CG_UPD_REMOTE_COMMIT:0:12}) lista para instalar en 1 clic sin contraseña." || true
+          "Nueva compilación ($(cg_format_short_commit "$CG_UPD_REMOTE_COMMIT")) lista para instalar en 1 clic sin contraseña." || true
       fi
     fi
     return 0

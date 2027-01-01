@@ -321,9 +321,14 @@ case "$ACTION" in
   scan-path)
     declare -a _sp_flags=("--caller-uid" "$CALLER_UID")
     declare -a _sp_targets=()
+    _sp_alert_only="false"
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --no-excludes|--light-parallel|--alert-only|--include-network)
+        --alert-only)
+          _sp_alert_only="true"
+          _sp_flags+=("$1")
+          ;;
+        --no-excludes|--light-parallel|--include-network)
           _sp_flags+=("$1")
           ;;
         *)
@@ -334,6 +339,9 @@ case "$ACTION" in
       esac
       shift
     done
+    if [[ "$CALLER_UID" != "0" && "$_sp_alert_only" != "true" ]]; then
+      _sp_flags+=("--action-mode" "quarantine-caller-uid")
+    fi
     (( ${#_sp_targets[@]} > 0 )) || { cg_log_error "Uso: scan-path [FLAGS] <B64URL_PATH...>"; exit 64; }
     cg_scan_path "${_sp_flags[@]}" "${_sp_targets[@]}"
     ;;

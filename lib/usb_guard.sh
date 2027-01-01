@@ -498,7 +498,7 @@ cg_usb_scan() {
   local clam_pid="$CG_SPAWNED_ENGINE_PID"
   local clam_starttime
   clam_starttime="$(_cg_job_proc_starttime "$clam_pid")"
-  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$files_total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
+  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas en RAM (local, sin red)…" --current 0 --total "$files_total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
 
   local aborted_by_unmount="false"
   local aborted_by_cancel="false"
@@ -534,7 +534,7 @@ cg_usb_scan() {
       sleep "$watchdog_interval"
       continue
     fi
-    local cur_usb=0 ph_usb="Cargando firmas…"
+    local cur_usb=0 ph_usb="Cargando firmas en RAM (local, sin red)…"
     if [[ -r "$count_tmp" ]]; then
       IFS= read -r cur_usb < "$count_tmp" 2>/dev/null || cur_usb=0
     fi

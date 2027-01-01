@@ -1052,6 +1052,13 @@ def classify_elevation_failure(rc: int, err: str) -> str:
     return "unexpected_error"
 
 
+def format_short_commit(val: str, default: str = "unknown") -> str:
+    raw = (val or "").strip() or default
+    if len(raw) > 12 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+        return raw[:12]
+    return raw
+
+
 def read_build_metadata(paths: GuardPaths) -> tuple:
     ver = "1.0.0"
     commit = "unknown"
@@ -1066,7 +1073,9 @@ def read_build_metadata(paths: GuardPaths) -> tuple:
                     if ln.startswith("CG_BUILD_VERSION="):
                         ver = ln.split("=", 1)[1].strip().strip('"') or ver
                     elif ln.startswith("CG_BUILD_COMMIT="):
-                        commit = (ln.split("=", 1)[1].strip().strip('"') or commit)[:12]
+                        commit = format_short_commit(
+                            ln.split("=", 1)[1].strip().strip('"'), commit
+                        )
                 break
             except OSError:
                 pass
@@ -2702,7 +2711,7 @@ class ControlCenterWindow:
         # Banner actualización disponible (ADR-021 — sin alterar escudo verde)
         upd_info = snap.get("update_info", {})
         if upd_info.get("update_available"):
-            rem_short = (upd_info.get("remote_commit") or "")[:12]
+            rem_short = format_short_commit(upd_info.get("remote_commit") or "", "")
             self.lbl_update_banner.set_markup(
                 f"<b>⬆ Actualización disponible:</b> nueva compilación <code>{GLib.markup_escape_text(rem_short)}</code> lista para instalar."
             )
@@ -3031,7 +3040,7 @@ class TrayApplication:
         add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {sig_short}")
         upd_info = snap.get("update_info", {})
         if upd_info.get("update_available"):
-            rem_short = (upd_info.get("remote_commit") or "")[:12]
+            rem_short = format_short_commit(upd_info.get("remote_commit") or "", "")
             mi_upd_now = Gtk.MenuItem(label=f"⬆ Actualizar Workstation-ClamGuard ahora ({rem_short})…")
             mi_upd_now.connect("activate", lambda *_: self.apply_update_one_click())
             self.menu.append(mi_upd_now)
@@ -3273,8 +3282,8 @@ class TrayApplication:
                 self.show_error("No se pudo comprobar actualizaciones", msg, parent=parent_win)
                 return
             ver = data.get("version", "1.0.0")
-            loc = (data.get("local_commit") or "unknown")[:12]
-            rem = (data.get("remote_commit") or "unknown")[:12]
+            loc = format_short_commit(data.get("local_commit"), "unknown")
+            rem = format_short_commit(data.get("remote_commit"), "unknown")
             repo_url = data.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard")
             if not data.get("update_available"):
                 self.show_info(
@@ -3397,7 +3406,7 @@ class TrayApplication:
 
         dlg = Gtk.AboutDialog(transient_for=parent_win, modal=True)
         dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
-        commit_short = (info.get("commit") or "unknown")[:12]
+        commit_short = format_short_commit(info.get("commit"), "unknown")
         dlg.set_version(f"v{info.get('version', '1.0.0')} ({commit_short})")
         signer_pr = info.get("official_signer", "ercasteran@gmail.com")
         signer_fp = info.get(

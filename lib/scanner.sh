@@ -158,6 +158,7 @@ _cg_scanner_build_filelist() {
   local out_file="$1"
   local newer_ref="${2:-}"
   local fallback_mtime_days="${3:-}"
+  local require_readable="${4:-false}"
   local max_mb="${CG_MAX_FILE_SIZE_MB:-200}"
   : > "$out_file"
 
@@ -179,8 +180,11 @@ _cg_scanner_build_filelist() {
   done
   (( ${#norm_targets[@]} > 0 )) || return 0
 
-  # Poda real de raíz (-prune) obligatoria: bóvedas cifradas eCryptfs + directorios internos + montajes de red
+  # Poda real de raíz (-prune) obligatoria: pseudo-FS kernel, bóvedas eCryptfs, directorios internos y montajes de red
   local -a prune_pats=(
+    "${prefix}/proc"
+    "${prefix}/sys"
+    "${prefix}/dev"
     "${prefix}/home/.ecryptfs"
     "*/.ecryptfs"
     "*/.Private"
@@ -229,6 +233,9 @@ _cg_scanner_build_filelist() {
   fi
 
   find_args+=( -type f )
+  if [[ "$require_readable" == "true" ]]; then
+    find_args+=( -readable )
+  fi
 
   if [[ -n "$newer_ref" && -f "$newer_ref" ]]; then
     find_args+=( -newer "$newer_ref" )
@@ -312,7 +319,7 @@ _cg_scanner_wait_engine() {
   CG_WAIT_ABORT_REASON=""
   local clam_starttime
   clam_starttime="$(_cg_job_proc_starttime "$clam_pid")"
-  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas…" --current 0 --total "$total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
+  cg_job_update "$job_id" --state "scanning" --phase "Cargando firmas en RAM (local, sin red)…" --current 0 --total "$total" --engine-pid "$clam_pid" --engine-starttime "$clam_starttime"
 
   local max_pause="${CG_JOB_MAX_PAUSE_SEC_OVERRIDE:-${CG_JOB_MAX_PAUSE_SEC:-3600}}"
   [[ "$max_pause" =~ ^[0-9]+$ && "$max_pause" -gt 0 ]] || max_pause=3600
@@ -348,7 +355,7 @@ _cg_scanner_wait_engine() {
       continue
     fi
 
-    local cur_n=0 ph="Cargando firmas…"
+    local cur_n=0 ph="Cargando firmas en RAM (local, sin red)…"
     if [[ -r "$count_tmp" ]]; then
       IFS= read -r cur_n < "$count_tmp" 2>/dev/null || cur_n=0
     fi
@@ -358,6 +365,64 @@ _cg_scanner_wait_engine() {
     cg_job_update "$job_id" --state "scanning" --phase "$ph" --current "$cur_n" --total "$total" --engine-pid "$clam_pid"
     sleep "$poll_sec"
   done
+}
+
+# ------------------------------------------------------------------------------
+# Clasificador de salidas rc=2 (ENOENT efímero vs error real del motor) — ADR-022
+# ------------------------------------------------------------------------------
+_cg_scanner_classify_rc2_output() {
+  local out_file="$1"
+  CG_LAST_SCAN_VANISHED_COUNT=0
+  [[ -s "$out_file" ]] || return 1
+
+  local line cand_path vanished=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -n "${line//[[:space:]]/}" ]] || continue
+
+    # Nunca degradar si hay amenazas o errores reales de permisos/motor
+    if [[ "$line" == *" FOUND" || "$line" == *"Permission denied"* || "$line" == *"Access denied"* || "$line" == *"LibClamAV Error"* ]]; then
+      return 1
+    fi
+
+    cand_path=""
+    case "$line" in
+      "WARNING: Can't open file "*": No such file or directory"|"ERROR: Can't open file "*": No such file or directory"|"Can't open file "*": No such file or directory")
+        cand_path="${line#*Can\'t open file }"
+        cand_path="${cand_path%: No such file or directory}"
+        ;;
+      "WARNING: Can't access file "*|"ERROR: Can't access file "*|"Can't access file "*)
+        cand_path="${line#*Can\'t access file }"
+        ;;
+      *": Can't access file")
+        cand_path="${line%: Can\'t access file}"
+        cand_path="${cand_path#WARNING: }"
+        cand_path="${cand_path#ERROR: }"
+        ;;
+      *": lstat() failed: No such file or directory")
+        cand_path="${line%: lstat() failed: No such file or directory}"
+        cand_path="${cand_path#WARNING: }"
+        cand_path="${cand_path#ERROR: }"
+        ;;
+      *": No such file or directory")
+        cand_path="${line%: No such file or directory}"
+        cand_path="${cand_path#WARNING: }"
+        cand_path="${cand_path#ERROR: }"
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+
+    if [[ "$cand_path" != /* || -e "$cand_path" || -L "$cand_path" ]]; then
+      return 1
+    fi
+    vanished=$(( vanished + 1 ))
+  done < "$out_file"
+
+  (( vanished > 0 )) || return 1
+  CG_LAST_SCAN_VANISHED_COUNT="$vanished"
+  return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -376,9 +441,13 @@ _cg_scanner_run_filelist() {
 
   CG_LAST_SCAN_FILES_COUNT=0
   CG_LAST_SCAN_THREATS_COUNT=0
+  CG_LAST_SCAN_QUARANTINED_COUNT=0
   CG_LAST_SCAN_OS_ALERT_COUNT=0
+  CG_LAST_SCAN_FOREIGN_UID_ALERT_COUNT=0
   CG_LAST_SCAN_DB_SAFE_COUNT=0
   CG_LAST_SCAN_NO_SPACE_COUNT=0
+  CG_LAST_SCAN_VANISHED_COUNT=0
+  CG_LAST_SCAN_ERR_DETAIL=""
   CG_LAST_SCAN_RC=0
 
   mkdir -p "$(dirname "$log_file")"
@@ -506,10 +575,13 @@ _cg_scanner_run_filelist() {
       local inf_sha inf_uid inf_scope iso_rc action_taken="alert_only"
       inf_sha="$(sha256sum -- "$infected_path" 2>/dev/null | awk '{print $1}' || echo unknown)"
       inf_uid="$(stat -c '%u' -- "$infected_path" 2>/dev/null || echo "$owner_uid")"
+      if [[ -n "${CG_ROOT_PREFIX:-}" && "${CG_ALLOW_NONROOT_SANDBOX:-0}" == "1" && -n "${CG_SANDBOX_FILE_OWNER_UID:-}" && "${CG_SANDBOX_FILE_OWNER_UID}" =~ ^[0-9]+$ ]]; then
+        inf_uid="$CG_SANDBOX_FILE_OWNER_UID"
+      fi
       inf_scope="$(cg_activity_sanitize_scope "$scan_type" "$infected_path")"
 
       qid=""
-      if [[ "$action_mode" == "quarantine" || "$action_mode" == "os-safe" || "$action_mode" == "quarantine-ops" ]] && cg_is_protected_home_database "$infected_path"; then
+      if [[ "$action_mode" == "quarantine" || "$action_mode" == "os-safe" || "$action_mode" == "quarantine-ops" || "$action_mode" == "quarantine-caller-uid" ]] && cg_is_protected_home_database "$infected_path"; then
         CG_LAST_SCAN_DB_SAFE_COUNT=$(( CG_LAST_SCAN_DB_SAFE_COUNT + 1 ))
         action_taken="db_safe_alert"
         printf '%s [DB-SAFE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
@@ -522,6 +594,7 @@ _cg_scanner_run_filelist() {
         qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")" || iso_rc=$?
         if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
           CG_LAST_QID="$qid"
+          CG_LAST_SCAN_QUARANTINED_COUNT=$(( CG_LAST_SCAN_QUARANTINED_COUNT + 1 ))
           action_taken="quarantined"
           printf '%s [QUARANTINED] QID=%s THREAT=%s PATH=%s\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
@@ -544,6 +617,7 @@ _cg_scanner_run_filelist() {
           qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")" || iso_rc=$?
           if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
             CG_LAST_QID="$qid"
+            CG_LAST_SCAN_QUARANTINED_COUNT=$(( CG_LAST_SCAN_QUARANTINED_COUNT + 1 ))
             action_taken="quarantined"
             printf '%s [QUARANTINED-OS-SAFE] QID=%s THREAT=%s PATH=%s\n' \
               "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
@@ -565,6 +639,41 @@ _cg_scanner_run_filelist() {
           printf '%s [OS-SAFE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
             "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
           cg_log_warn "Amenaza en ruta crítica del SO (OS-Safe Solo-Alerta, archivo preservado): ${threat} | ${infected_path}"
+        fi
+      elif [[ "$action_mode" == "quarantine-caller-uid" ]]; then
+        if ! _cg_scanner_is_os_safe_quarantine_path "$infected_path"; then
+          CG_LAST_SCAN_OS_ALERT_COUNT=$(( CG_LAST_SCAN_OS_ALERT_COUNT + 1 ))
+          action_taken="os_safe_alert"
+          printf '%s [OS-SAFE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
+          cg_log_warn "Amenaza en ruta crítica del SO (OS-Safe Solo-Alerta, archivo preservado): ${threat} | ${infected_path}"
+        elif [[ "$inf_uid" != "$owner_uid" ]]; then
+          CG_LAST_SCAN_FOREIGN_UID_ALERT_COUNT=$(( CG_LAST_SCAN_FOREIGN_UID_ALERT_COUNT + 1 ))
+          action_taken="alert_only"
+          printf '%s [ZERO-TRUST-UID-ALERT-ONLY] CALLER_UID=%s FILE_UID=%s THREAT=%s PATH=%s\n' \
+            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$owner_uid" "$inf_uid" "$threat" "$infected_path" >> "$log_file"
+          cg_log_warn "Amenaza en archivo de otro propietario (UID=${inf_uid}, Solo-Alerta Zero-Trust): ${threat} | ${infected_path}"
+        else
+          iso_rc=0
+          qid="$(cg_quarantine_isolate --print-qid "$infected_path" "$threat" "$origin_type")" || iso_rc=$?
+          if (( iso_rc == 0 )) && [[ -n "$qid" ]]; then
+            CG_LAST_QID="$qid"
+            CG_LAST_SCAN_QUARANTINED_COUNT=$(( CG_LAST_SCAN_QUARANTINED_COUNT + 1 ))
+            action_taken="quarantined"
+            printf '%s [QUARANTINED-UID-OWN] QID=%s THREAT=%s PATH=%s\n' \
+              "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$qid" "$threat" "$infected_path" >> "$log_file"
+            cg_log_warn "Amenaza aislada (Propietario UID=${owner_uid}): QID=${qid} | ${threat} | ${infected_path}"
+          elif (( iso_rc == 28 )); then
+            CG_LAST_SCAN_NO_SPACE_COUNT=$(( CG_LAST_SCAN_NO_SPACE_COUNT + 1 ))
+            action_taken="alert_no_space"
+            printf '%s [NO-SPACE-ALERT-ONLY] THREAT=%s PATH=%s\n' \
+              "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$threat" "$infected_path" >> "$log_file"
+            cg_notify_send "critical" "threat" "Workstation-ClamGuard: Cuarentena sin espacio" \
+              "Amenaza '${threat}' detectada en ${inf_scope}, pero /var/quarantine no tiene capacidad suficiente."
+          else
+            action_taken="alert_only"
+            cg_log_error "No se pudo aislar '${infected_path}' (${threat})."
+          fi
         fi
       elif [[ "$action_mode" == "quarantine-ops" ]]; then
         if [[ -n "$ops_helper" ]] && command -v pkexec >/dev/null 2>&1; then
@@ -621,15 +730,36 @@ _cg_scanner_run_filelist() {
     fi
   fi
 
+  # Tolerancia a archivos efímeros desaparecidos (ENOENT) y extracción diagnóstica en rc>=2 (ADR-022)
+  if (( clam_rc == 2 && CG_LAST_SCAN_THREATS_COUNT == 0 )); then
+    if _cg_scanner_classify_rc2_output "$out_tmp"; then
+      printf '%s [TRANSIENT-VANISHED-SKIP] %s archivo(s) efímero(s) desaparecido(s) durante el análisis; degradando rc=2 -> 0.\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$CG_LAST_SCAN_VANISHED_COUNT" >> "$log_file"
+      clam_rc=0
+    fi
+  fi
+
+  if (( clam_rc >= 2 )); then
+    local _raw_err_summary=""
+    _raw_err_summary="$(awk 'NF { a[++n]=$0; if (n==3) exit } END { for (i=1; i<=n; i++) printf "%s%s", (i>1 ? " | " : ""), a[i] }' "$out_tmp" 2>/dev/null || true)"
+    if [[ -n "$_raw_err_summary" ]]; then
+      CG_LAST_SCAN_ERR_DETAIL="$(cg_sanitize_display_text "$_raw_err_summary")"
+    else
+      CG_LAST_SCAN_ERR_DETAIL="El motor ClamAV finalizó con código ${clam_rc} sin salida detallada."
+    fi
+  fi
+
   local res_lbl="clean"
   if (( clam_rc == 1 )); then
     if (( CG_LAST_SCAN_NO_SPACE_COUNT > 0 )); then
       res_lbl="alert_no_space"
     elif (( CG_LAST_SCAN_DB_SAFE_COUNT > 0 )); then
       res_lbl="db_safe_alert"
-    elif [[ "$action_mode" == "os-safe" && "$CG_LAST_SCAN_OS_ALERT_COUNT" -gt 0 ]]; then
+    elif [[ ( "$action_mode" == "os-safe" || "$action_mode" == "quarantine-caller-uid" ) && "$CG_LAST_SCAN_OS_ALERT_COUNT" -gt 0 ]]; then
       res_lbl="os_safe_alert"
-    elif [[ "$action_mode" == "quarantine" || "$action_mode" == "quarantine-ops" || "$action_mode" == "os-safe" ]]; then
+    elif [[ "$action_mode" == "quarantine-caller-uid" && "$CG_LAST_SCAN_FOREIGN_UID_ALERT_COUNT" -gt 0 && "$CG_LAST_SCAN_QUARANTINED_COUNT" -eq 0 ]]; then
+      res_lbl="alert_only"
+    elif [[ "$action_mode" == "quarantine" || "$action_mode" == "quarantine-ops" || "$action_mode" == "os-safe" || "$action_mode" == "quarantine-caller-uid" ]]; then
       res_lbl="threats_isolated"
     else
       res_lbl="alert_only"
@@ -868,6 +998,111 @@ cg_scan_full() {
 }
 
 # ------------------------------------------------------------------------------
+# Sonda rápida de legibilidad en targets (ADR-022 / HotFix 23)
+# ------------------------------------------------------------------------------
+_cg_scanner_count_unreadable_in_targets() {
+  local mode="${1:---probe-first}"
+  shift
+  local -a probe_targets=("$@")
+  local prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  local unreadable_count=0
+  local -a dir_list=()
+  local t
+  for t in "${probe_targets[@]}"; do
+    [[ -n "$t" ]] || continue
+    if [[ ! -r "$t" ]] || { [[ -d "$t" && ! -x "$t" ]]; }; then
+      unreadable_count=$(( unreadable_count + 1 ))
+      if [[ "$mode" == "--probe-first" ]]; then
+        return 0
+      fi
+      continue
+    fi
+    if [[ -d "$t" ]]; then
+      if [[ "$t" != "/" ]]; then
+        t="${t%/}"
+      fi
+      dir_list+=("$t")
+    fi
+  done
+
+  if (( ${#dir_list[@]} > 0 )); then
+    local -a prune_pats=(
+      "${prefix}/proc"
+      "${prefix}/sys"
+      "${prefix}/dev"
+      "${prefix}/home/.ecryptfs"
+      "*/.ecryptfs"
+      "*/.Private"
+      "${CG_QUARANTINE_DIR}"
+      "${CG_STATE_DIR}"
+      "${CG_RUN_DIR}"
+    )
+    if [[ "${CG_SCAN_INCLUDE_NETWORK:-false}" != "true" ]]; then
+      local _net_mp
+      while IFS= read -r _net_mp; do
+        [[ -n "$_net_mp" ]] && prune_pats+=("$_net_mp")
+      done < <(cg_list_network_mountpoints)
+    fi
+    local -a filter_args=()
+    local pat dpat
+    for pat in "${CG_SCAN_RESOLVED_EXCLUDES[@]+"${CG_SCAN_RESOLVED_EXCLUDES[@]}"}"; do
+      [[ -n "$pat" ]] || continue
+      if [[ "$pat" == *"/*" ]]; then
+        dpat="${pat%/*}"
+        [[ -n "$dpat" && "$dpat" != "*" ]] && prune_pats+=("$dpat")
+        filter_args+=( -not -path "$pat" )
+      elif [[ "$pat" != *"*"* && "$pat" != *"?"* && "$pat" != *"["* ]]; then
+        prune_pats+=("$pat")
+      else
+        filter_args+=( -not -path "$pat" )
+      fi
+    done
+
+    local -a find_probe=("${dir_list[@]}" "(")
+    local first_p="true" pp
+    for pp in "${prune_pats[@]}"; do
+      [[ -n "$pp" ]] || continue
+      if [[ "$first_p" == "true" ]]; then
+        first_p="false"
+      else
+        find_probe+=("-o")
+      fi
+      find_probe+=(-path "$pp")
+    done
+    find_probe+=(")" -prune -o "(")
+    if (( ${#filter_args[@]} > 0 )); then
+      find_probe+=("${filter_args[@]}")
+    fi
+    find_probe+=("(" -type d "(" ! -readable -o ! -executable ")" -o -type f ! -readable ")" -print)
+    if [[ "$mode" == "--probe-first" ]]; then
+      find_probe+=(-quit)
+    fi
+    find_probe+=(")")
+
+    if [[ "$mode" == "--probe-first" ]]; then
+      local first_hit=""
+      first_hit="$(find "${find_probe[@]}" 2>/dev/null || true)"
+      if [[ -n "$first_hit" ]]; then
+        return 0
+      fi
+    else
+      local sub_cnt=0
+      sub_cnt="$(find "${find_probe[@]}" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+      [[ "$sub_cnt" =~ ^[0-9]+$ ]] || sub_cnt=0
+      unreadable_count=$(( unreadable_count + sub_cnt ))
+    fi
+  fi
+
+  if [[ "$mode" == "--probe-first" ]]; then
+    return 1
+  fi
+  printf '%d\n' "$unreadable_count"
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # 3. Escaneo bajo demanda sobre archivo(s) o carpeta(s) (`scan path`, Nemo %F)
 # ------------------------------------------------------------------------------
 cg_scan_path() {
@@ -883,6 +1118,18 @@ cg_scan_path() {
     case "$1" in
       --alert-only)
         action_mode="alert-only"
+        ;;
+      --action-mode)
+        shift
+        case "${1:-}" in
+          quarantine|alert-only|os-safe|quarantine-caller-uid)
+            action_mode="$1"
+            ;;
+          *)
+            cg_log_error "Modo de acción no válido para 'scan path': ${1:-}"
+            return 64
+            ;;
+        esac
         ;;
       --no-excludes)
         no_excludes="true"
@@ -917,21 +1164,48 @@ cg_scan_path() {
   fi
 
   local t
-  local need_root_read="false"
   for t in "${targets[@]}"; do
     if [[ ! -e "$t" ]]; then
       cg_log_error "Ruta objetivo no encontrada: '${t}'"
       return 1
     fi
-    if [[ ! -r "$t" ]] || { [[ -d "$t" && ! -x "$t" ]]; }; then
-      need_root_read="true"
-    fi
   done
 
-  # Si no somos root y alguna ruta exige privilegios de lectura, delegar en Nivel 1 (sin contraseña)
+  cg_load_config
+  cg_detect_hardware
+  cg_compute_adaptive_quotas
+
+  # Preparar exclusiones efectivas antes de la sonda de legibilidad para no elevar por rutas excluidas
+  CG_SCAN_RESOLVED_EXCLUDES=("${CG_QUARANTINE_DIR}/*" "${CG_STATE_DIR}/*" "${CG_RUN_DIR}/*")
+  if [[ "$no_excludes" != "true" ]]; then
+    local dir_scope="scheduled"
+    [[ "$origin_type" == "usb" ]] && dir_scope="usb"
+    cg_exclusions_collect_for_scope "$dir_scope"
+    local ep eg phys_ep
+    for ep in "${CG_EFF_EXCL_PATHS[@]}"; do
+      [[ -n "$ep" ]] || continue
+      phys_ep="$(_cg_paths_to_physical "$ep")"
+      CG_SCAN_RESOLVED_EXCLUDES+=("$phys_ep" "${phys_ep}/*")
+    done
+    for eg in "${CG_EFF_EXCL_GLOBS[@]}"; do
+      [[ -n "$eg" ]] && CG_SCAN_RESOLVED_EXCLUDES+=("$eg")
+    done
+  fi
+
+  local need_root_read="false"
+  local require_readable_only="false"
+  if ! cg_is_root; then
+    if CG_SCAN_INCLUDE_NETWORK="$include_network" _cg_scanner_count_unreadable_in_targets --probe-first "${targets[@]}"; then
+      need_root_read="true"
+    fi
+  fi
+
+  # Si no somos root y alguna ruta/subarchivo exige privilegios de lectura, delegar en Nivel 1 (sin contraseña)
   if ! cg_is_root && [[ "$need_root_read" == "true" ]]; then
     local ops_helper=""
-    if ops_helper="$(_cg_scanner_resolve_ops_helper 2>/dev/null)" && command -v pkexec >/dev/null 2>&1; then
+    if [[ "${CG_FORCE_NO_POLKIT:-0}" != "1" ]] \
+       && ops_helper="$(_cg_scanner_resolve_ops_helper 2>/dev/null)" \
+       && command -v pkexec >/dev/null 2>&1; then
       local -a ops_args=(scan-path)
       [[ "$no_excludes" == "true" ]] && ops_args+=(--no-excludes)
       [[ "$light_parallel" == "true" ]] && ops_args+=(--light-parallel)
@@ -943,17 +1217,19 @@ cg_scan_path() {
       cg_exec_elevated --allow-rc1 ops "$ops_helper" "${ops_args[@]}"
       return $?
     fi
-    cg_require_root "scan path" || return 1
+    require_readable_only="true"
+    local skipped_cnt=0
+    skipped_cnt="$(CG_SCAN_INCLUDE_NETWORK="$include_network" _cg_scanner_count_unreadable_in_targets --count "${targets[@]}")"
+    cg_log_warn "Polkit no disponible: se omitieron ${skipped_cnt} ruta(s) sin permiso de lectura; analizando archivos legibles."
   fi
 
-  # Usuario normal sobre rutas legibles: corre sin contraseña y eleva solo si detecta amenaza
+  # Usuario normal sobre rutas legibles: corre sin contraseña y eleva solo si detecta amenaza;
+  # si corre elevado vía Nivel 1 con CALLER_UID != 0, aplicar Zero-Trust OS-Safe por UID.
   if ! cg_is_root && [[ "$action_mode" == "quarantine" ]]; then
     action_mode="quarantine-ops"
+  elif cg_is_root && [[ "$action_mode" == "quarantine" && -n "$caller_uid" && "$caller_uid" =~ ^[0-9]+$ && "$caller_uid" != "0" ]]; then
+    action_mode="quarantine-caller-uid"
   fi
-
-  cg_load_config
-  cg_detect_hardware
-  cg_compute_adaptive_quotas
 
   local owner_uid="${caller_uid:-0}"
   if ! cg_is_root; then
@@ -991,10 +1267,16 @@ cg_scan_path() {
   local -a dir_targets=()
   for t in "${targets[@]}"; do
     if [[ -f "$t" && ! -L "$t" ]]; then
+      if [[ "$require_readable_only" == "true" && ! -r "$t" ]]; then
+        continue
+      fi
       local abs_dir
       abs_dir="$(cd "$(dirname -- "$t")" && pwd -P)"
       printf '%s/%s\n' "$abs_dir" "$(basename -- "$t")" >> "$filelist"
     elif [[ -d "$t" ]]; then
+      if [[ "$require_readable_only" == "true" && ( ! -r "$t" || ! -x "$t" ) ]]; then
+        continue
+      fi
       dir_targets+=("$t")
     else
       rm -f "$filelist"
@@ -1008,22 +1290,7 @@ cg_scan_path() {
     local dir_list=""
     cg_mktemp_work "dirlist" dir_list || { rm -f "$filelist"; cg_job_finish "$job_id" "0" "0" "error"; return 28; }
     CG_SCAN_RESOLVED_TARGETS=("${dir_targets[@]}")
-    CG_SCAN_RESOLVED_EXCLUDES=("${CG_QUARANTINE_DIR}/*" "${CG_STATE_DIR}/*" "${CG_RUN_DIR}/*")
-    if [[ "$no_excludes" != "true" ]]; then
-      local dir_scope="scheduled"
-      [[ "$origin_type" == "usb" ]] && dir_scope="usb"
-      cg_exclusions_collect_for_scope "$dir_scope"
-      local ep eg phys_ep
-      for ep in "${CG_EFF_EXCL_PATHS[@]}"; do
-        [[ -n "$ep" ]] || continue
-        phys_ep="$(_cg_paths_to_physical "$ep")"
-        CG_SCAN_RESOLVED_EXCLUDES+=("$phys_ep" "${phys_ep}/*")
-      done
-      for eg in "${CG_EFF_EXCL_GLOBS[@]}"; do
-        [[ -n "$eg" ]] && CG_SCAN_RESOLVED_EXCLUDES+=("$eg")
-      done
-    fi
-    CG_SCAN_INCLUDE_NETWORK="$include_network" _cg_scanner_build_filelist "$dir_list" ""
+    CG_SCAN_INCLUDE_NETWORK="$include_network" _cg_scanner_build_filelist "$dir_list" "" "" "$require_readable_only"
     cat "$dir_list" >> "$filelist"
     rm -f "$dir_list"
   fi
@@ -1047,6 +1314,8 @@ cg_scan_path() {
     cg_notify_send "low" "info" "Workstation-ClamGuard: Análisis limpio" "Analizados ${CG_LAST_SCAN_FILES_COUNT} archivo(s) en ${scope_label} sin amenazas."
   elif (( rc == 1 )); then
     cg_notify_send "critical" "threat" "Workstation-ClamGuard: Amenaza en '${scope_label}'" "Detectadas ${CG_LAST_SCAN_THREATS_COUNT} amenaza(s) (modo=${action_mode})."
+  elif (( rc >= 2 )); then
+    cg_log_error "Escaneo de '${scope_label}' falló (código ${rc}): ${CG_LAST_SCAN_ERR_DETAIL:-Error interno del motor ClamAV.}"
   fi
 
   if declare -F cg_plugins_emit >/dev/null 2>&1; then
