@@ -1061,7 +1061,7 @@ def format_short_commit(val: str, default: str = "unknown") -> str:
 
 
 def read_build_metadata(paths: GuardPaths) -> tuple:
-    ver = "1.0.2"
+    ver = "1.0.3"
     commit = "unknown"
     candidates = (
         Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
@@ -1193,6 +1193,97 @@ def parse_update_state(paths: GuardPaths) -> dict:
         "is_fresh": is_fresh,
         "signers_ok": has_active_ssh_signers(paths),
     }
+
+
+def release_foreign_lock_fds(paths: GuardPaths) -> list:
+    """Cierra en memoria descriptores heredados hacia candados .lock ajenos (ADR-026)."""
+    closed = []
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        return closed
+    own_locks = {str(paths.lock_file)}
+    try:
+        own_locks.add(os.path.realpath(str(paths.lock_file)))
+    except OSError:
+        pass
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        return closed
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        fd_num = int(name)
+        if fd_num < 3:
+            continue
+        try:
+            target = os.readlink(str(entry))
+        except OSError:
+            continue
+        clean_target = target[:-10] if target.endswith(" (deleted)") else target
+        if clean_target in own_locks:
+            continue
+        if (
+            clean_target.endswith(".lock")
+            or "/clamguard/locks/" in clean_target
+            or "/run/lock/clamguard" in clean_target
+        ):
+            try:
+                os.close(fd_num)
+                closed.append((fd_num, target))
+            except OSError:
+                pass
+    return closed
+
+
+def has_active_self_update_job(paths: GuardPaths, snap: dict = None) -> bool:
+    jobs = (
+        snap.get("jobs", [])
+        if isinstance(snap, dict) and isinstance(snap.get("jobs"), list)
+        else parse_jobs_live(paths)
+    )
+    for jb in jobs:
+        if jb.get("scan_type") == "self-update" and jb.get("state") in (
+            "preparing",
+            "queued",
+            "scanning",
+            "updating",
+        ):
+            return True
+    return False
+
+
+def build_detached_update_recovery_cmd(
+    paths: GuardPaths, reopen_cc: bool, use_signed_ops: bool
+) -> list:
+    upd_helper = paths.ops_pkexec_bin if use_signed_ops else paths.admin_pkexec_bin
+    upd_action = "self-update-signed" if use_signed_ops else "self-update"
+    cc_flag = "--control-center" if reopen_cc else ""
+    script = (
+        '"$1" tray stop >/dev/null 2>&1 || true; '
+        "sleep 0.2; "
+        'if ! pkexec "$2" "$3" >/dev/null 2>&1; then '
+        '  if [ -n "$4" ]; then "$1" tray start "$4" >/dev/null 2>&1 || true; '
+        '  else "$1" tray start >/dev/null 2>&1 || true; fi; '
+        '  if command -v notify-send >/dev/null 2>&1; then '
+        '    notify-send -u normal -a "Workstation-ClamGuard" '
+        '      "No se pudo completar la actualización" '
+        '      "La interfaz gráfica fue restaurada. Revisa tu conexión e inténtalo de nuevo." '
+        "      >/dev/null 2>&1 || true; "
+        "  fi; "
+        "fi"
+    )
+    return [
+        "bash",
+        "-c",
+        script,
+        "clamguard-update-recovery",
+        str(paths.cli_bin),
+        str(upd_helper),
+        upd_action,
+        cc_flag,
+    ]
 
 
 def detect_runtime_desktop_env() -> tuple:
@@ -1721,6 +1812,13 @@ def run_self_check(paths: GuardPaths) -> int:
         errors.append("parse_update_state devolvió modo inválido")
     if compute_shield_state({"state": "idle"}, {"active": False}, {"stale": False}, []) != "active":
         errors.append("Escudo verde debe permanecer intacto ante actualización de app")
+    if has_active_self_update_job(paths, {"jobs": []}) is not False:
+        errors.append("has_active_self_update_job debe retornar False sin jobs")
+    if has_active_self_update_job(paths, {"jobs": [{"scan_type": "self-update", "state": "updating"}]}) is not True:
+        errors.append("has_active_self_update_job debe retornar True con job updating")
+    rec_cmd = build_detached_update_recovery_cmd(paths, reopen_cc=True, use_signed_ops=True)
+    if len(rec_cmd) != 8 or rec_cmd[0] != "bash" or rec_cmd[6] != "self-update-signed" or rec_cmd[7] != "--control-center":
+        errors.append("build_detached_update_recovery_cmd generó comando inválido")
 
     # Validar visibilidad
     if compute_visibility("always", "active") is not True:
@@ -1944,14 +2042,14 @@ class ControlCenterWindow:
         self.btn_ack_threat = Gtk.Button(label="Marcar alerta revisada")
         self.btn_ack_threat.set_no_show_all(True)
         self.btn_ack_threat.connect("clicked", lambda *_: self.app.ack_threat())
-        btn_upd_app = Gtk.Button(label="Actualizar suite…")
-        btn_upd_app.set_tooltip_text("Comprobar e instalar actualizaciones de Workstation-ClamGuard desde GitHub")
-        btn_upd_app.connect("clicked", lambda *_: self.app.check_and_prompt_update(parent=self.window))
+        self.btn_upd_app = Gtk.Button(label="Actualizar suite…")
+        self.btn_upd_app.set_tooltip_text("Comprobar e instalar actualizaciones de Workstation-ClamGuard desde GitHub")
+        self.btn_upd_app.connect("clicked", lambda *_: self.app.check_and_prompt_update(parent=self.window))
         btn_about = Gtk.Button(label="Acerca de…")
         btn_about.set_tooltip_text("Versión, licencia GPL-2.0-or-later, créditos y aviso de marcas")
         btn_about.connect("clicked", lambda *_: self.app.show_about_dialog(parent=self.window))
         hdr_actions.pack_start(self.btn_ack_threat, False, False, 0)
-        hdr_actions.pack_start(btn_upd_app, False, False, 0)
+        hdr_actions.pack_start(self.btn_upd_app, False, False, 0)
         hdr_actions.pack_start(btn_about, False, False, 0)
         header.pack_end(hdr_actions, False, False, 0)
         vbox.pack_start(header, False, False, 0)
@@ -2894,14 +2992,30 @@ class ControlCenterWindow:
             ms_lbl.set_text(txt)
             ms_lbl.set_tooltip_text(txt)
 
-        # Banner actualización disponible (ADR-021 — sin alterar escudo verde)
-        if upd_info.get("update_available"):
+        # Banner actualización disponible / progreso no bloqueante (ADR-021 / ADR-026)
+        upd_running = self.app.is_self_update_running(snap)
+        if getattr(self, "btn_upd_app", None) is not None:
+            self.btn_upd_app.set_sensitive(not upd_running)
+            self.btn_upd_app.set_label("Actualizando…" if upd_running else "Actualizar suite…")
+
+        if upd_running:
+            self.lbl_update_banner.set_markup(
+                "<b>⏳ Actualizando Workstation-ClamGuard…</b> La ventana se reiniciará sola al finalizar."
+            )
+            self.btn_update_now.set_label("Actualizando…")
+            self.btn_update_now.set_sensitive(False)
+            self.update_box.set_visible(True)
+        elif upd_info.get("update_available"):
             rem_short = format_short_commit(upd_info.get("remote_commit") or "", "")
             self.lbl_update_banner.set_markup(
                 f"<b>⬆ Actualización disponible:</b> nueva compilación <code>{GLib.markup_escape_text(rem_short)}</code> lista para instalar."
             )
+            self.btn_update_now.set_label("Actualizar ahora")
+            self.btn_update_now.set_sensitive(True)
             self.update_box.set_visible(True)
         else:
+            self.btn_update_now.set_label("Actualizar ahora")
+            self.btn_update_now.set_sensitive(True)
             self.update_box.set_visible(False)
 
         upd_mode = upd_info.get("mode", "notify")
@@ -3062,6 +3176,7 @@ class TrayApplication:
         self._pause_timer_id = 0
         self._hold_timer_id = 0
         self._upd_check_inflight = False
+        self._self_update_inflight = False
         self._startup_upd_timer_id = 0
 
         self.control_center = None
@@ -3254,7 +3369,12 @@ class TrayApplication:
         sig_short = format_signatures_summary(sigs, include_limit=False)
         add_label_item(f"Perfil: {prof} | Rol: {role} | Firmas: {sig_short}")
         upd_info = snap.get("update_info", {})
-        if upd_info.get("update_available"):
+        upd_running = self.is_self_update_running(snap)
+        if upd_running:
+            mi_upd_now = Gtk.MenuItem(label="⏳ Actualizando Workstation-ClamGuard…")
+            mi_upd_now.set_sensitive(False)
+            self.menu.append(mi_upd_now)
+        elif upd_info.get("update_available"):
             rem_short = format_short_commit(upd_info.get("remote_commit") or "", "")
             mi_upd_now = Gtk.MenuItem(label=f"⬆ Actualizar Workstation-ClamGuard ahora ({rem_short})…")
             mi_upd_now.connect("activate", lambda *_: self.apply_update_one_click())
@@ -3396,8 +3516,13 @@ class TrayApplication:
         mi_tui.connect("activate", lambda *_: open_terminal_tui(self.paths.cli_bin))
         self.menu.append(mi_tui)
 
-        mi_self_upd = Gtk.MenuItem(label="Actualizar Workstation-ClamGuard…")
-        mi_self_upd.connect("activate", lambda *_: self.check_and_prompt_update())
+        mi_self_upd = Gtk.MenuItem(
+            label="Actualizando Workstation-ClamGuard…" if upd_running else "Actualizar Workstation-ClamGuard…"
+        )
+        if upd_running:
+            mi_self_upd.set_sensitive(False)
+        else:
+            mi_self_upd.connect("activate", lambda *_: self.check_and_prompt_update())
         self.menu.append(mi_self_upd)
 
         mi_about = Gtk.MenuItem(label="Acerca de Workstation-ClamGuard…")
@@ -3438,18 +3563,81 @@ class TrayApplication:
             on_done=_done,
         )
 
+    def is_self_update_running(self, snap: dict = None) -> bool:
+        return bool(
+            self._self_update_inflight
+            or has_active_self_update_job(self.paths, snap or self.current_snapshot)
+        )
+
+    def restart_tray_and_retry_update(self):
+        reopen_cc = bool(self.control_center is not None and self.control_center.window.get_visible())
+        if reopen_cc:
+            try:
+                self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
+                self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+        cmd = build_detached_update_recovery_cmd(
+            self.paths,
+            reopen_cc=reopen_cc,
+            use_signed_ops=has_active_ssh_signers(self.paths),
+        )
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            self.show_error(
+                "No se pudo lanzar el reinicio automático",
+                str(exc),
+                action="self-update-recovery",
+                suggest_report=False,
+            )
+
     def apply_update_one_click(self, parent=None):
         parent_win = parent or (self.control_center.window if self.control_center else None)
+        if self.is_self_update_running():
+            self.show_info(
+                "Actualización en progreso",
+                "Ya hay una actualización de Workstation-ClamGuard descargándose o instalándose. "
+                "La interfaz se reiniciará automáticamente al finalizar.",
+                parent=parent_win,
+            )
+            return
+
+        # Purgar en caliente cualquier descriptor .lock heredado antes de actualizar (ADR-026)
+        release_foreign_lock_fds(self.paths)
+
         if self.control_center is not None and self.control_center.window.get_visible():
             try:
                 self.paths.cc_open_flag.parent.mkdir(parents=True, exist_ok=True)
                 self.paths.cc_open_flag.write_text("1\n", encoding="utf-8")
             except OSError:
                 pass
+
+        self._self_update_inflight = True
+        self.refresh_ui(refresh_status=False)
+
+        def _on_upd_done():
+            self._self_update_inflight = False
+            self.refresh_ui(refresh_status=False)
+
         if has_active_ssh_signers(self.paths):
-            self.run_ops_action("self-update-signed", label="self-update", parent=parent_win)
+            cmd = build_ops_command(self.paths, "self-update-signed")
         else:
-            self.run_admin_action("self-update", parent=parent_win)
+            cmd = build_admin_command(self.paths, "self-update")
+        self.run_elevated_command(
+            cmd,
+            action_label="self-update",
+            parent=parent_win,
+            on_final=_on_upd_done,
+            refresh_status=True,
+        )
 
     def open_control_center(self):
         if self.control_center is None:
@@ -3485,6 +3673,14 @@ class TrayApplication:
 
     def check_and_prompt_update(self, parent=None):
         parent_win = parent or (self.control_center.window if self.control_center else None)
+        if self.is_self_update_running():
+            self.show_info(
+                "Actualización en progreso",
+                "Ya hay una actualización de Workstation-ClamGuard descargándose o instalándose. "
+                "La interfaz se reiniciará automáticamente al finalizar.",
+                parent=parent_win,
+            )
+            return
 
         def _done(rc, out, err):
             data = {}
@@ -3496,7 +3692,7 @@ class TrayApplication:
                 msg = data.get("error") or err.strip() or f"Error consultando el repositorio (rc={rc})."
                 self.show_error("No se pudo comprobar actualizaciones", msg, parent=parent_win)
                 return
-            ver = data.get("version", "1.0.2")
+            ver = data.get("version", "1.0.3")
             loc = format_short_commit(data.get("local_commit"), "unknown")
             rem = format_short_commit(data.get("remote_commit"), "unknown")
             repo_url = data.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard")
@@ -3597,7 +3793,7 @@ class TrayApplication:
         parent_win = parent or (self.control_center.window if self.control_center else None)
         info = {
             "name": "Workstation-ClamGuard",
-            "version": "1.0.2",
+            "version": "1.0.3",
             "commit": "unknown",
             "license": "GPL-2.0-or-later",
             "repo_url": "https://github.com/DonEmilioJose/Workstation-ClamGuard",
@@ -3622,7 +3818,7 @@ class TrayApplication:
         dlg = Gtk.AboutDialog(transient_for=parent_win, modal=True)
         dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
         commit_short = format_short_commit(info.get("commit"), "unknown")
-        dlg.set_version(f"v{info.get('version', '1.0.2')} ({commit_short})")
+        dlg.set_version(f"v{info.get('version', '1.0.3')} ({commit_short})")
         signer_pr = info.get("official_signer", "ercasteran@gmail.com")
         signer_fp = info.get(
             "official_signer_fingerprint",
@@ -3880,8 +4076,31 @@ class TrayApplication:
                         else "Se alcanzó el límite de tareas simultáneas en curso. Espera a que finalice alguna tarea."
                     )
                 )
+                if action_label == "self-update":
+                    if has_active_self_update_job(self.paths):
+                        self.show_info("Actualización ya en progreso", msg_29, parent=parent_win)
+                        return
+                    dlg = Gtk.MessageDialog(
+                        transient_for=parent_win,
+                        flags=0,
+                        message_type=Gtk.MessageType.WARNING,
+                        buttons=Gtk.ButtonsType.NONE,
+                        text="Candado de actualización retenido en la sesión",
+                    )
+                    dlg.format_secondary_text(
+                        f"{msg_29}\n\n"
+                        "No se detecta ninguna actualización activa en segundo plano. "
+                        "¿Deseas reiniciar la interfaz automáticamente para liberar el candado y completar la actualización ahora?"
+                    )
+                    dlg.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+                    dlg.add_button("Reiniciar interfaz y reintentar ahora", Gtk.ResponseType.ACCEPT)
+                    resp = dlg.run()
+                    dlg.destroy()
+                    if resp == Gtk.ResponseType.ACCEPT:
+                        self.restart_tray_and_retry_update()
+                    return
                 self.show_error(
-                    "Actualización ya en curso" if action_label == "self-update" else "Cuota de tareas alcanzada",
+                    "Cuota de tareas alcanzada",
                     msg_29,
                     parent=parent_win,
                     action=action_label,
@@ -4096,6 +4315,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(raw_argv)
 
     paths = GuardPaths()
+    release_foreign_lock_fds(paths)
 
     if args.askpass is not None:
         return run_askpass_dialog(paths, args.askpass)

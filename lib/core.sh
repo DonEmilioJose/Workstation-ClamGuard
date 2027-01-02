@@ -8,7 +8,7 @@
 readonly _CG_CORE_LOADED=1
 
 CG_APP_NAME="Workstation-ClamGuard"
-CG_VERSION="${CG_VERSION:-1.0.2}"
+CG_VERSION="${CG_VERSION:-1.0.3}"
 CG_LICENSE_SPDX="GPL-2.0-or-later"
 CG_REPO_URL="${CG_REPO_URL:-https://github.com/DonEmilioJose/Workstation-ClamGuard}"
 CG_ISSUES_URL="${CG_ISSUES_URL:-${CG_REPO_URL}/issues}"
@@ -372,7 +372,7 @@ cg_recommend_github_issue() {
   local action_label="${1:-operación}"
   local rc="${2:-1}"
   local raw_detail="${3:-}"
-  local ver="${CG_VERSION:-1.0.2}"
+  local ver="${CG_VERSION:-1.0.3}"
   local commit="unknown"
   local de="${CG_HW_DESKTOP:-${XDG_CURRENT_DESKTOP:-unknown}}"
 

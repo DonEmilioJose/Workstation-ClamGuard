@@ -139,7 +139,7 @@ build_signed_tree() {
   rm -rf "$src"
   mkdir -p "$src"
   cp -a "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/etc" "${REPO_ROOT}/desktop" "${REPO_ROOT}/plugins.d" "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/README.md" "${REPO_ROOT}/install.sh" "$src/"
-  sed -i "s/CG_VERSION=\"\${CG_VERSION:-1.0.2}\"/CG_VERSION=\"\${CG_VERSION:-${ver}}\"/" "${src}/lib/core.sh"
+  sed -i -E "s/CG_VERSION=\"\\\$\{CG_VERSION:-[^}]+\}\"/CG_VERSION=\"\${CG_VERSION:-${ver}}\"/" "${src}/lib/core.sh"
 
   # Reemplazar desktop/clamguard-tray en el staging de prueba por un demonio ligero (sleep 45) que escribe su PID
   cat > "${src}/desktop/clamguard-tray" <<'EOF'
