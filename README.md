@@ -147,8 +147,8 @@ clamguard quarantine delete <QID>        # Elimina definitivamente un elemento p
 ```
 *(Las acciones globales `quarantine list --all-users` y `quarantine purge` delegan limpiamente en `clamguard-admin-pkexec` solicitando autenticación de administrador).*
 
-#### Integración Gráfica (Cinnamon/Nemo y Unidades USB/LUKS)
-- **Menú contextual en Nemo:** Haz clic derecho sobre cualquier archivo o carpeta → **"Escanear con Workstation-ClamGuard"**.
+#### Integración Gráfica (5 Gestores de Archivos y Unidades USB/LUKS)
+- **Menú contextual en 5 gestores de archivos (`Nemo`, `Thunar`, `Caja`, `Nautilus`, `Dolphin`):** Haz clic derecho sobre cualquier archivo o carpeta → **"Escanear con Workstation-ClamGuard"**.
 - **Escaneo rápido bajo demanda sin `root` (modo alerta):**
   ```bash
   clamguard scan path ~/Descargas --alert-only
@@ -242,150 +242,7 @@ sudo clamguard uninstall --purge-config --purge-quarantine
 
 ---
 
-## 3. Instrucciones de Ejecución a Nivel Desarrollador
-
-### 3.1 Estructura Modular del Repositorio
-
-```text
-Workstation-ClamGuard/
-├── bin/
-│   ├── clamguard                  # CLI principal y punto de entrada TUI/tray
-│   ├── clamguard-pkexec           # Helper Polkit Nivel 2 (auth_self_keep, restaurar/borrar cuarentena propia)
-│   ├── clamguard-ops-pkexec       # Helper Polkit Nivel 1 (allow_active=yes, firmas/escaneos/jobs propios)
-│   ├── clamguard-admin-pkexec     # Helper Polkit Nivel 3 (auth_admin_keep, anti-tampering global)
-│   ├── clamguard-onaccess         # Wrapper clamonacc -> cuarentena transaccional TSV v1
-│   └── clamguard-freshclam-mon    # Wrapper monitor clamav-freshclam.service (0% CPU idle)
-├── lib/
-│   ├── core.sh                       # Logging TTY/syslog, parser seguro, JSON puro, CG_ROOT_PREFIX
-│   ├── hw_detect.sh                  # Autodetección agnóstica (RAM, CPU, batería/AC, escritorio)
-│   ├── profiles.sh                   # Cuotas adaptativas (ligero/realtime) y roles globales
-│   ├── pkg_manager.sh                # Instalación APT, gobierno systemd, fangfrisch, tmpfiles.d, udev, XDG
-│   ├── quarantine.sh                 # Motor transaccional TSV v1 (12 cols, flock, SHA-256, 0000)
-│   ├── user_policy.sh                # Gobernanza multi-usuario Zero-Trust (user.conf)
-│   ├── activity.sh                   # Telemetría viva X/N con privacidad DAC e historial 50 filas
-│   ├── jobs.sh                       # Orquestador multi-job, cola híbrida, SIGSTOP/SIGCONT y setpriv/clamav
-│   ├── pause.sh                      # Pausa multinivel (4 niveles × 4 plazos, systemd-run, tmpfs)
-│   ├── whitelist.sh                  # Lista blanca criptográfica SHA-256 sincronizada con .fp nativo
-│   ├── paths_exclusions.sh           # Rutas Real-Time/programadas, exclusions.tsv, guardrails y clamd.conf
-│   ├── notify.sh                     # Notificaciones D-Bus multi-sesión vía loginctl
-│   ├── scanner.sh                    # Escaneo incremental/full/path, firmas y self-test EICAR
-│   ├── usb_guard.sh                  # Guardián hotplug USB/LUKS, watchdog desmontaje y Zenity
-│   ├── plugins.sh                    # Bus seguro de hooks plugins.d/ (root:root, timeout 15s)
-│   ├── updater.sh                    # Metadatos about, comprobación y auto-actualización segura (git)
-│   └── tui.sh                        # Menú interactivo ANSI
-├── LICENSE                           # Licencia GNU GPL v2.0 o posterior (GPL-2.0-or-later)
-├── etc/
-│   ├── config.conf                   # Plantilla de configuración global
-│   ├── roles/{dev,office,strict}.conf
-│   ├── fangfrisch/fangfrisch.conf.tpl
-│   ├── polkit/org.clamguard.policy
-│   ├── systemd/clamguard-{incremental,weekly}.{service.tpl,timer}
-│   ├── systemd/clamguard-usb@.service.tpl
-│   ├── udev/99-clamguard-usb.rules
-│   └── logrotate/clamguard
-├── desktop/
-│   ├── clamguard-tray             # Applet bandeja (XApp/Ayatana) + Centro de Control GTK3 5 pestañas
-│   ├── clamguard-tray.desktop     # Lanzador menú aplicaciones (--control-center)
-│   ├── clamguard-tray-autostart.desktop # Autostart XDG de sesión
-│   ├── clamguard.nemo_action      # Acción contextual Cinnamon/Nemo
-│   └── icons/clamguard-*.svg      # 5 escudos SVG de color + 5 variantes simbólicas
-├── plugins.d/README.md               # Especificación oficial del contrato de plugins v1
-├── legacy/setup-clamav-workstation.sh
-└── tests/                            # 15 suites automatizadas en sandbox (sin sudo)
-```
-
-### 3.2 Ejecución en Modo Desarrollo y Sandbox Aislado (`CG_ROOT_PREFIX`)
-
-Todo el núcleo soporta inyección de prefijo raíz (`CG_ROOT_PREFIX`) para ejecutar y depurar cualquier flujo **sin `sudo` y sin modificar el sistema host**:
-
-```bash
-# 1. Probar comandos de lectura directamente desde el repositorio
-./bin/clamguard --version
-./bin/clamguard status --json
-NO_COLOR=1 ./bin/clamguard status
-printf '1\n2\n0\n' | ./bin/clamguard tui
-
-# 2. Levantar un sandbox efímero aislado para probar flujos privilegiados sin root
-SB="$(mktemp -d)"
-mkdir -p "${SB}/proc" "${SB}/sys/class/power_supply" "${SB}/etc/clamguard"
-printf 'MemTotal:       8192000 kB\n' > "${SB}/proc/meminfo"
-cp etc/config.conf "${SB}/etc/clamguard/config.conf"
-
-# Aplicar rol y consultar estado dentro del sandbox sin tocar /etc del host
-CG_ROOT_PREFIX="$SB" CG_ALLOW_NONROOT_SANDBOX=1 ./bin/clamguard role apply dev
-CG_ROOT_PREFIX="$SB" ./bin/clamguard status --json
-
-# Limpiar sandbox
-rm -rf "$SB"
-```
-
-### 3.3 Compuerta de Sintaxis y Batería de Pruebas Automatizadas
-
-Antes de cualquier commit o pull request, ejecuta la compuerta de sintaxis y las 15 suites de pruebas en sandbox (todas usan mocks aislados en `PATH` y no requieren `sudo`):
-
-```bash
-# 1. Compuerta obligatoria de sintaxis Bash y Python (y shellcheck si está disponible)
-bash -n bin/clamguard bin/clamguard-pkexec bin/clamguard-ops-pkexec bin/clamguard-admin-pkexec bin/clamguard-onaccess bin/clamguard-freshclam-mon lib/*.sh tests/*.sh
-python3 -m py_compile desktop/clamguard-tray
-
-# 2. Ejecutar la batería completa (15 suites en verde)
-bash tests/test_fase1_core.sh && \
-bash tests/test_fase2_quarantine_polkit.sh && \
-bash tests/test_fase3_scanner_systemd.sh && \
-bash tests/test_fase4_usb_desktop.sh && \
-bash tests/test_fase5_tui_plugins_e2e.sh && \
-bash tests/test_fase6_backend_controls.sh && \
-bash tests/test_fase7_tray_ui.sh && \
-bash tests/test_fase8_paths_exclusions_onaccess.sh && \
-bash tests/test_fase9_tray_paths_tab.sh && \
-bash tests/test_fase10_jobs_ops_scans.sh && \
-bash tests/test_fase11_gui_jobs_sync.sh && \
-bash tests/test_fase13_zero_prompt_ops_and_delegation.sh && \
-bash tests/test_fase14_no_run_ecryptfs_streaming.sh && \
-bash tests/test_fase15_selftest_setpriv_and_install_lifecycle.sh && \
-bash tests/test_fase16_rebrand_migration_about_update.sh
-```
-
-| Suite | Cobertura Principal | Aserciones |
-|---|---|---|
-| `tests/test_fase1_core.sh` | 4 perfiles de hardware (Laptop 8G, Workstation 32G, Mini-PC 4G XFCE, Headless), gobierno post-APT `systemd`, `profile`/`role apply`, `status --json` y `uninstall`. | **58** |
-| `tests/test_fase2_quarantine_polkit.sh` | Cuarentena `TSV v1` (rutas con espacios/símbolos, blobs `000`, `SHA-256`, symlinks, `flock` paralelo), aislamiento Polkit `UID 1000` vs `1001`, Zero-Trust `user.conf` y purga 90d. | **46** |
-| `tests/test_fase3_scanner_systemd.sh` | Escaneo incremental `last_incremental.ts`, aplazamiento en batería + recuperación AC, D-Bus `loginctl` multi-sesión, `signatures`, `self-test` EICAR y unidades `systemd` adaptativas. | **35** |
-| `tests/test_fase4_usb_desktop.sh` | Hotplug USB/LUKS (`dm-0`), diálogo Zenity (`rc=0`, timeout `rc=5`, cancelar `rc=1`, Headless), límite tamaño USB, watchdog de aborto al extraer y `.nemo_action` condicional. | **40** |
-| `tests/test_fase5_tui_plugins_e2e.sh` | Seguridad anti-escalación `plugins.d/` (`0777`/`0775`/symlink/UID/timeout), emisión real de los 5 eventos `v1`, menú TUI ANSI, `logrotate` 30d y ciclo E2E completo. | **34** |
-| `tests/test_fase6_backend_controls.sh` | Telemetría viva `X/N` con privacidad DAC, anillo de historial (50 eventos), pausa multinivel (4×4 + aborto + `scan path`), lista blanca `SHA-256` (`.fp`), vigencia de firmas (`72h`) y doble Polkit. | **56** |
-| `tests/test_fase7_tray_ui.sh` | Validación XML de 10 SVG, `--self-check` GI headless, máquina de 5 estados de escudo + privacidad DAC en tooltip, preferencias `tray mode`/`style`, guardrail RAM `<16 GiB`, despliegue XDG/iconos y degradación headless. | **35** |
-| `tests/test_fase8_paths_exclusions_onaccess.sh` | Presets Real-Time (`ingress`/`full`/`custom`) + XDG `Descargas`/`Downloads`, guardrails Zero-Trust, exclusiones 4 alcances + toggle + persistencia ante roles, `--no-excludes`, `paths test`, bloque reversible `clamd.conf` y wrapper On-Access -> `TSV v1`. | **59** |
-| `tests/test_fase9_tray_paths_tab.sh` | 5.ª pestaña GTK3 `"Rutas y Exclusiones"`, `--dump-paths`, `--test-path`, flujo Base64URL Polkit completo y propagación de aviso `Descargas excluida` al escudo/tooltip de bandeja. | **24** |
-| `tests/test_fase10_jobs_ops_scans.sh` | `tmpfiles.d`, `freshclam-mon`, multi-job DAC, cola híbrida (`ligero` FIFO=1 vs paralelo=2), pausa `SIGSTOP`/reanudación `SIGCONT`/cancelación/auto-cancelación por timeout, Polkit 3-niveles (`ops-pkexec` + `quarantine-isolate-verified`), `scan path` `%F`, `scan device` y `scan system` *OS-Safe*. | **36** |
-| `tests/test_fase11_gui_jobs_sync.sh` | `--self-check`, `--dump-jobs`, reconexión tras creación tardía de `/var/tmp/clamguard/jobs`, badge `45/120 (+1)`, estado `En pausa 45/120` en escudo azul `scanning`, retención visual `100%`, constructores Polkit 3-niveles, `CG_USER_LIGHT_PARALLEL` y Nemo `%F`. | **15** |
-| `tests/test_fase13_zero_prompt_ops_and_delegation.sh` | Aislamiento sandbox vs host en resolución de helpers, delegación Nivel 1 (`ops-pkexec`, 0 contraseñas) para firmas/USB/`pause resume`/cuarentena propia (`list`/`verify`/`restore`/`delete` + rechazo `126` cross-UID), delegación Nivel 3 (`admin-pkexec`) para `pause set`/`whitelist add`/`quarantine purge`/`quarantine list --all-users`/`paths sync`, enrutamiento TUI y botones GTK3. | **41** |
-| `tests/test_fase14_no_run_ecryptfs_streaming.sh` | Arquitectura Cero-`/run` (`/var/tmp/clamguard` + `tmpfiles.d` `D!`/`R!`), saneamiento automático en `install`, poda `find -prune` (`/home/.ecryptfs`, `*/.Private`, `node_modules`), preservación de `last_incremental.ts` ante `eCryptfs` desmontado, ventana `24 h` (`-mtime -1`) en primer incremental, streaming sin líneas `: OK` en disco y Fallo Temprano limpio (`rc=28`) ante `ENOSPC` sin `.act.*` huérfanos. | **29** |
-| `tests/test_fase15_selftest_setpriv_and_install_lifecycle.sh` | Sonda `setpriv --securebits=+no_setuid_fixup,+no_setuid_fixup_locked` (`0600`/`0700`), filtro streaming `awk` por exclusión (`: Access denied` preservado), `self-test` E2E unificado en `/var/tmp/clamguard/.tmp` (`1` sola fila `self-test`, `0` filas `path`), y ciclo de vida automático en `install` (cancelación de jobs, parada/arranque de servicios respetando pausas permanentes, y parada/arranque automático de `clamguard-tray` + reapertura de `--control-center`). | **23** |
-| `tests/test_fase16_rebrand_migration_about_update.sh` | Licencia `GPL-2.0-or-later`, aviso de marcas registradas, higiene de rebranding `clamguard`, migración automática no destructiva desde `clamav-guard` (cuarentena + `SHA-256` + configuración + bloque `clamd.conf` + limpieza de artefactos heredados), `clamguard about --json`, `clamguard update --check/--apply` contra repositorio Git bare y delegación Polkit Nivel 3 `self-update`. | **39** |
-
-### 3.4 Desarrollo de Extensiones y Plugins (`plugins.d/` Contrato `v1`)
-
-Puedes extender `Workstation-ClamGuard` en cualquier lenguaje (Bash, Python, Go, Rust) para integrarlo con webhooks, SIEM, Telegram/Slack o YARA sin modificar el núcleo:
-
-1. Coloca el ejecutable en `/etc/clamguard/plugins.d/` siguiendo el patrón `[0-9][0-9]-nombre` (ej. `10-siem-alert.sh`).
-2. Asegura los permisos obligatorios anti-escalación (cualquier symlink, propietario distinto de `root:root` o permiso escribible por grupo/otros es rechazado automáticamente):
-   ```bash
-   sudo chown root:root /etc/clamguard/plugins.d/10-siem-alert.sh
-   sudo chmod 0750 /etc/clamguard/plugins.d/10-siem-alert.sh
-   ```
-3. Consume las variables del contrato `v1` (`CG_SCHEMA_VERSION`, `CG_EVENT`, `CG_TIMESTAMP`, `CG_SCAN_TYPE`, `CG_PROFILE`, `CG_TARGET_PATH`, `CG_THREAT_NAME`, `CG_SHA256`, `CG_QUARANTINE_ID`, `CG_OWNER_UID`, `CG_OWNER_USER`, `CG_MANIFEST_PATH`, `CG_EXIT_CODE`). Consulta la especificación completa en [plugins.d/README.md](plugins.d/README.md).
-
-### 3.5 Estándares de Contribución
-
-- **Zero-Dependencies en el core:** Prohibido introducir `jq`, `sqlite3`, `python3` o `perl` dentro de `bin/` o `lib/`.
-- **Modo estricto y aislamiento:** Todo ejecutable usa `#!/usr/bin/env bash` y `set -euo pipefail`; toda librería en `lib/*.sh` declara guardia de carga única (`_CG_<MOD>_LOADED`), variables globales con prefijo `CG_` y variables locales con `local`.
-- **Aislamiento de pruebas (`CG_ROOT_PREFIX`):** Toda operación sobre rutas del sistema (`/etc`, `/var`, `/proc`, `/sys`, `/run`) debe respetar `CG_ROOT_PREFIX` para permitir pruebas completas sin `sudo`.
-- **Compuerta obligatoria:** Todo cambio debe pasar `bash -n` y las 15 suites en `tests/` en verde antes de abrir un pull request.
-
----
-
-## 4. Contrato del Manifiesto de Cuarentena (`TSV v1`) y Referencias
+## 3. Contrato del Manifiesto de Cuarentena (`TSV v1`) y Referencias
 
 El manifiesto transaccional `/var/quarantine/clamguard/manifest.tsv` (`0600 root:root`, protegido con `flock` en `/run/lock/clamguard-manifest.lock`) utiliza un esquema plano de **12 columnas separadas por tabulación (`\t`)** apto para integraciones externas:
 
@@ -406,6 +263,9 @@ El manifiesto transaccional `/var/quarantine/clamguard/manifest.tsv` (`0600 root
 
 ### Referencias del Repositorio
 
+> ¿Quieres contribuir, explorar la arquitectura modular, crear un plugin `v1`, levantar un sandbox `CG_ROOT_PREFIX` o ejecutar las 27 suites de pruebas? Consulta **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+- Guía de desarrollo, arquitectura y pruebas: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Especificación del Bus de Hooks y Plugins (`v1`): [plugins.d/README.md](plugins.d/README.md)
 - Política Polkit de aislamiento por `UID`: [etc/polkit/org.clamguard.policy](etc/polkit/org.clamguard.policy)
 - Reglas `udev` USB y LUKS: [etc/udev/99-clamguard-usb.rules](etc/udev/99-clamguard-usb.rules)
@@ -413,7 +273,7 @@ El manifiesto transaccional `/var/quarantine/clamguard/manifest.tsv` (`0600 root
 
 ---
 
-## 5. Licencia, Marcas Registradas y Atribuciones
+## 4. Licencia, Marcas Registradas y Atribuciones
 
 ### Licencia
 
