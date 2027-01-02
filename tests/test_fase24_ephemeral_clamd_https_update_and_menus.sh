@@ -435,9 +435,9 @@ exit 0
 EOF
 chmod +x "${MOCK3}/apt-get" "${MOCK3}/systemctl" "${MOCK3}/udevadm" "${MOCK3}/notify-send"
 
-# 3A: Instalar y verificar retiro de clamtk, divert y 5 gestores
+# 3A: Instalar y verificar retiro de clamtk, divert (modo unify_menu) y 5 gestores
 PATH="${MOCK3}:${PATH}" CG_ROOT_PREFIX="$SB3" CG_ALLOW_NONROOT_SANDBOX=1 XDG_CURRENT_DESKTOP="XFCE" \
-  "$CLI" install --profile ligero --role office --yes >/dev/null
+  "$CLI" install --profile ligero --role office --clamtk-coexist unify_menu --yes >/dev/null
 
 assert_not_contains "$(cat "$APT3_LOG")" "clamtk" "3A: install NO solicita clamtk a APT"
 assert_file_missing "${SB3}/usr/share/nemo/actions/nemo-sendto-clamtk.nemo_action" "3A: entrada Nemo de clamtk ocultada vía divert"

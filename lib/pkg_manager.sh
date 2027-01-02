@@ -882,8 +882,10 @@ _cg_pkg_cleanup_legacy_runtime() {
 cg_pkg_install() {
   local req_profile=""
   local req_role=""
+  local req_clamtk_coexist=""
   local explicit_profile="false"
   local explicit_role="false"
+  local explicit_clamtk_coexist="false"
   local reset_defaults="false"
   local assume_yes="false"
   local skip_apt_if_present="false"
@@ -908,6 +910,15 @@ cg_pkg_install() {
         req_role="${1#*=}"
         explicit_role="true"
         ;;
+      --clamtk-coexist)
+        shift
+        req_clamtk_coexist="${1:-}"
+        explicit_clamtk_coexist="true"
+        ;;
+      --clamtk-coexist=*)
+        req_clamtk_coexist="${1#*=}"
+        explicit_clamtk_coexist="true"
+        ;;
       --reset-defaults)
         reset_defaults="true"
         ;;
@@ -924,6 +935,16 @@ cg_pkg_install() {
     esac
     shift
   done
+
+  if [[ -n "$req_clamtk_coexist" ]]; then
+    case "$req_clamtk_coexist" in
+      keep_both|unify_menu) ;;
+      *)
+        cg_log_error "Valor inválido para --clamtk-coexist: '${req_clamtk_coexist}'. Usa keep_both | unify_menu."
+        return 1
+        ;;
+    esac
+  fi
 
   if [[ -n "$req_profile" ]]; then
     case "$req_profile" in
@@ -992,7 +1013,30 @@ cg_pkg_install() {
   fi
   cg_compute_adaptive_quotas "$resolved_profile"
 
-  if [[ -t 0 && "$assume_yes" != "true" ]]; then
+  if [[ "$explicit_clamtk_coexist" != "true" ]]; then
+    if [[ "$had_existing_config" == "true" ]]; then
+      req_clamtk_coexist="${CG_CLAMTK_COEXIST_MODE:-keep_both}"
+    else
+      req_clamtk_coexist="keep_both"
+      if declare -F cg_clamtk_detect_status >/dev/null 2>&1; then
+        cg_clamtk_detect_status
+        if [[ "$CG_CLAMTK_INSTALLED" == "true" && ( -t 0 || "${CG_TEST_FORCE_INTERACTIVE:-0}" == "1" ) && "$assume_yes" != "true" ]]; then
+          cg_clamtk_print_comparison
+          printf 'Opciones de convivencia en el escritorio:\n'
+          printf '  [1] Mantener ambas aplicaciones y ambos menús contextuales visibles (por defecto)\n'
+          printf '  [2] Mantener ClamTk en el menú de aplicaciones y unificar solo el clic derecho\n'
+          local coexist_reply=""
+          read -r -p "Elige una opción [1/2] (Enter = 1): " coexist_reply || true
+          case "${coexist_reply}" in
+            2) req_clamtk_coexist="unify_menu" ;;
+            *) req_clamtk_coexist="keep_both" ;;
+          esac
+        fi
+      fi
+    fi
+  fi
+
+  if [[ ( -t 0 || "${CG_TEST_FORCE_INTERACTIVE:-0}" == "1" ) && "$assume_yes" != "true" ]]; then
     printf '\nResumen de instalación de Workstation-ClamGuard:\n'
     printf '  Hardware: %s MiB RAM (~%s GiB) | %s cores | Batería: %s | Escritorio: %s (%s)\n' \
       "$CG_HW_RAM_MIB" "$CG_HW_RAM_GIB" "$CG_HW_CPU_CORES" "$CG_HW_HAS_BATTERY" "$CG_HW_DESKTOP" "$CG_HW_FILE_MANAGER"
@@ -1343,6 +1387,11 @@ EOF
     cg_role_apply "$req_role"
   else
     cg_log_info "Rol '${req_role}' y parámetros personalizados en ${CG_CONFIG_FILE} conservados."
+  fi
+
+  if [[ "$had_existing_config" != "true" || "$explicit_clamtk_coexist" == "true" ]]; then
+    cg_set_config_key "$CG_CONFIG_FILE" "CG_CLAMTK_COEXIST_MODE" "${req_clamtk_coexist:-keep_both}"
+    CG_CLAMTK_COEXIST_MODE="${req_clamtk_coexist:-keep_both}"
   fi
 
   cg_pkg_configure_systemd_units

@@ -1188,6 +1188,24 @@ cg_scan_path() {
   cg_detect_hardware
   cg_compute_adaptive_quotas
 
+  # Si el usuario apunta explícitamente a la bóveda de ClamTk (~/.clamtk/viruses),
+  # degradar a solo-alerta y permitir inspeccionarla sin mover archivos ni romper ~/.clamtk/restore (ADR-025).
+  local explicit_clamtk_vault="false"
+  local _ct_log
+  for t in "${targets[@]}"; do
+    _ct_log="$(_cg_paths_to_logical "$t" 2>/dev/null || printf '%s' "$t")"
+    case "$_ct_log" in
+      */.clamtk/viruses|*/.clamtk/viruses/*)
+        explicit_clamtk_vault="true"
+        break
+        ;;
+    esac
+  done
+  if [[ "$explicit_clamtk_vault" == "true" ]]; then
+    action_mode="alert-only"
+    cg_log_info "Objetivo dentro de la bóveda de ClamTk (~/.clamtk/viruses): análisis en modo solo-alerta para preservar ~/.clamtk/restore."
+  fi
+
   # Preparar exclusiones efectivas antes de la sonda de legibilidad para no elevar por rutas excluidas
   CG_SCAN_RESOLVED_EXCLUDES=("${CG_QUARANTINE_DIR}/*" "${CG_STATE_DIR}/*" "${CG_RUN_DIR}/*")
   if [[ "$no_excludes" != "true" ]]; then
@@ -1201,7 +1219,11 @@ cg_scan_path() {
       CG_SCAN_RESOLVED_EXCLUDES+=("$phys_ep" "${phys_ep}/*")
     done
     for eg in "${CG_EFF_EXCL_GLOBS[@]}"; do
-      [[ -n "$eg" ]] && CG_SCAN_RESOLVED_EXCLUDES+=("$eg")
+      [[ -n "$eg" ]] || continue
+      if [[ "$explicit_clamtk_vault" == "true" && ( "$eg" == "*/.clamtk/viruses" || "$eg" == "*/.clamtk/viruses/*" ) ]]; then
+        continue
+      fi
+      CG_SCAN_RESOLVED_EXCLUDES+=("$eg")
     done
   fi
 

@@ -313,7 +313,207 @@ _cg_dm_remove_fm_script() {
 }
 
 # ------------------------------------------------------------------------------
-# Instalación integral de menús contextuales (5 gestores + divert ClamTk)
+# Coexistencia Respetuosa con ClamTk (Detección, Crontab Solo-Lectura y Modo) — ADR-025
+# ------------------------------------------------------------------------------
+_cg_clamtk_scan_crontab_stream() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "$line" ]] && continue
+    [[ "$line" == *"# clamtk-scan"* ]] && CG_CLAMTK_HAS_CRON_SCAN="true"
+    [[ "$line" == *"# clamtk-defs"* ]] && CG_CLAMTK_HAS_CRON_DEFS="true"
+  done
+}
+
+cg_clamtk_detect_status() {
+  cg_init_paths
+  local prefix="${CG_ROOT_PREFIX:-}"
+  prefix="${prefix%/}"
+
+  CG_CLAMTK_INSTALLED="false"
+  CG_CLAMTK_COEXIST_EFFECTIVE="${CG_CLAMTK_COEXIST_MODE:-keep_both}"
+  case "$CG_CLAMTK_COEXIST_EFFECTIVE" in
+    keep_both|unify_menu) ;;
+    *) CG_CLAMTK_COEXIST_EFFECTIVE="keep_both" ;;
+  esac
+  CG_CLAMTK_DIVERTED="false"
+  CG_CLAMTK_HAS_USER_VAULT="false"
+  CG_CLAMTK_HAS_CRON_SCAN="false"
+  CG_CLAMTK_HAS_CRON_DEFS="false"
+
+  local cand
+  for cand in \
+    "${prefix}/usr/bin/clamtk" \
+    "${prefix}/usr/share/applications/clamtk.desktop" \
+    "${prefix}/usr/share/nemo/actions/nemo-sendto-clamtk.nemo_action" \
+    "${prefix}/usr/share/Thunar/sendto/thunar-sendto-clamtk.desktop" \
+    "${prefix}/usr/share/kservices5/clamtk-kde.desktop" \
+    "${prefix}/usr/share/kio/servicemenus/clamtk-kde.desktop"; do
+    if [[ -e "$cand" || -L "$cand" ]]; then
+      CG_CLAMTK_INSTALLED="true"
+      break
+    fi
+  done
+  if [[ "$CG_CLAMTK_INSTALLED" != "true" && -s "$CG_DIVERTS_MANIFEST" ]]; then
+    CG_CLAMTK_INSTALLED="true"
+  fi
+  if [[ "$CG_CLAMTK_INSTALLED" != "true" && -z "$prefix" ]] && command -v clamtk >/dev/null 2>&1; then
+    CG_CLAMTK_INSTALLED="true"
+  fi
+
+  if [[ -s "$CG_DIVERTS_MANIFEST" ]]; then
+    CG_CLAMTK_DIVERTED="true"
+  elif [[ -z "$prefix" ]] && command -v dpkg-divert >/dev/null 2>&1; then
+    if dpkg-divert --list 2>/dev/null | grep -Fq "clamguard"; then
+      CG_CLAMTK_DIVERTED="true"
+    fi
+  fi
+
+  if [[ -d "${prefix}/home" ]]; then
+    local uhome
+    shopt -s nullglob
+    for uhome in "${prefix}/home"/*; do
+      if [[ -d "${uhome}/.clamtk/viruses" && ! -L "${uhome}/.clamtk/viruses" ]]; then
+        CG_CLAMTK_HAS_USER_VAULT="true"
+        break
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  # Inspección 100% solo-lectura de tareas programadas de ClamTk (# clamtk-scan / # clamtk-defs)
+  if [[ -n "${CG_TEST_CLAMTK_CRONTAB_FILE:-}" && -r "$CG_TEST_CLAMTK_CRONTAB_FILE" ]]; then
+    _cg_clamtk_scan_crontab_stream < "$CG_TEST_CLAMTK_CRONTAB_FILE"
+  fi
+  if [[ -d "${prefix}/var/spool/cron/crontabs" && -r "${prefix}/var/spool/cron/crontabs" ]]; then
+    local cf
+    shopt -s nullglob
+    for cf in "${prefix}/var/spool/cron/crontabs"/*; do
+      [[ -f "$cf" && -r "$cf" && ! -L "$cf" ]] || continue
+      _cg_clamtk_scan_crontab_stream < "$cf"
+    done
+    shopt -u nullglob
+  fi
+  if [[ -z "$prefix" && -z "${CG_TEST_CLAMTK_CRONTAB_FILE:-}" ]] && command -v crontab >/dev/null 2>&1; then
+    local cur_ct=""
+    cur_ct="$(crontab -l 2>/dev/null || true)"
+    if [[ -n "$cur_ct" ]]; then
+      _cg_clamtk_scan_crontab_stream <<< "$cur_ct"
+    fi
+  fi
+  return 0
+}
+
+cg_clamtk_print_comparison() {
+  cg_clamtk_detect_status
+  cat <<'EOF'
+
+==============================================================================
+  Convivencia detectada: ClamTk y Workstation-ClamGuard
+==============================================================================
+  Ambas aplicaciones son software libre y abierto apoyado en el mismo motor
+  oficial ClamAV® y pueden convivir perfectamente en tu estación de trabajo:
+
+  [Similitudes]
+   • Motor antivirus: ambas utilizan el motor oficial ClamAV® y comparten la
+     base de firmas del sistema (/var/lib/clamav) sin duplicar descargas.
+   • Análisis bajo demanda: ambas permiten analizar archivos o carpetas
+     desde una interfaz gráfica o el menú contextual del gestor de archivos.
+
+  [Diferencias]
+   • ClamTk: interfaz gráfica clásica por usuario orientada a análisis
+     manuales puntuales, cuarentena local en ~/.clamtk/viruses y tareas
+     programadas en crontab de usuario.
+   • Workstation-ClamGuard: orquestador de sistema con perfiles adaptativos
+     (Ligero con worker RAM efímero / Tiempo Real On-Access), feeds extra
+     Fangfrisch, bóveda transaccional aislada (/var/quarantine/clamguard),
+     guardián USB/LUKS, indicador de bandeja y CLI/TUI/GUI.
+
+  [Respeto Técnico Mutuo]
+   • Workstation-ClamGuard protege automáticamente ~/.clamtk/viruses y
+     ~/.clamtk/db en escaneos generales/programados para no alterar el
+     índice de restauración (~/.clamtk/restore) de ClamTk.
+EOF
+  if [[ "$CG_CLAMTK_HAS_CRON_SCAN" == "true" || "$CG_CLAMTK_HAS_CRON_DEFS" == "true" ]]; then
+    printf '\n  [Aviso informativo de programación]\n'
+    printf '   • Se detectó una tarea programada activa de ClamTk en crontab'
+    [[ "$CG_CLAMTK_HAS_CRON_SCAN" == "true" ]] && printf ' (# clamtk-scan)'
+    [[ "$CG_CLAMTK_HAS_CRON_DEFS" == "true" ]] && printf ' (# clamtk-defs)'
+    printf '.\n'
+    printf '   • Workstation-ClamGuard no modifica tu crontab. Si prefieres evitar\n'
+    printf '     escaneos duplicados, puedes coordinar los horarios desde el\n'
+    printf '     Programador de ClamTk o pausar los timers con "clamguard pause".\n'
+  fi
+  printf '==============================================================================\n\n'
+}
+
+cg_clamtk_coexist_status() {
+  local json_mode="false"
+  [[ "${1:-}" == "--json" ]] && json_mode="true"
+  cg_load_config
+  cg_clamtk_detect_status
+
+  if [[ "$json_mode" == "true" ]]; then
+    printf '{\n'
+    printf '  "installed": %s,\n' "$(cg_json_bool "$CG_CLAMTK_INSTALLED")"
+    printf '  "coexist_mode": "%s",\n' "$(cg_json_escape "$CG_CLAMTK_COEXIST_EFFECTIVE")"
+    printf '  "diverted": %s,\n' "$(cg_json_bool "$CG_CLAMTK_DIVERTED")"
+    printf '  "user_vault": %s,\n' "$(cg_json_bool "$CG_CLAMTK_HAS_USER_VAULT")"
+    printf '  "cron_scan": %s,\n' "$(cg_json_bool "$CG_CLAMTK_HAS_CRON_SCAN")"
+    printf '  "cron_defs": %s\n' "$(cg_json_bool "$CG_CLAMTK_HAS_CRON_DEFS")"
+    printf '}\n'
+    return 0
+  fi
+
+  printf '%s=== Coexistencia con ClamTk ===%s\n' "${CG_CLR_BOLD}" "${CG_CLR_RESET}"
+  printf '  ClamTk detectado:      %s\n' "$CG_CLAMTK_INSTALLED"
+  printf '  Modo de convivencia:   %s\n' "$CG_CLAMTK_COEXIST_EFFECTIVE"
+  printf '  Menú clic derecho:     %s\n' "$( [[ "$CG_CLAMTK_DIVERTED" == "true" ]] && echo "unificado en Workstation-ClamGuard (ClamTk activo en menú de apps)" || echo "ambos menús visibles" )"
+  printf '  Bóveda ~/.clamtk:      %s (protegida automáticamente)\n' "$CG_CLAMTK_HAS_USER_VAULT"
+  printf '  Crontab ClamTk:        scan=%s | defs=%s (solo-lectura)\n' "$CG_CLAMTK_HAS_CRON_SCAN" "$CG_CLAMTK_HAS_CRON_DEFS"
+}
+
+cg_clamtk_coexist_set_mode() {
+  local mode="${1:-}"
+  case "$mode" in
+    keep_both|unify_menu) ;;
+    *)
+      cg_log_error "Modo de convivencia inválido: '${mode}'. Usa: keep_both | unify_menu."
+      return 64
+      ;;
+  esac
+
+  if ! cg_is_root; then
+    local helper=""
+    if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
+       && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
+       && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+      cg_exec_elevated admin "$helper" clamtk-coexist-mode "$mode"
+      return $?
+    fi
+    cg_require_root "clamtk-coexist mode" || return 1
+  fi
+
+  cg_init_paths
+  if declare -F cg_ensure_config_initialized >/dev/null 2>&1; then
+    cg_ensure_config_initialized
+  fi
+  cg_set_config_key "$CG_CONFIG_FILE" "CG_CLAMTK_COEXIST_MODE" "$mode"
+  CG_CLAMTK_COEXIST_MODE="$mode"
+
+  if [[ "$mode" == "unify_menu" ]]; then
+    cg_desktop_divert_clamtk
+    cg_log_ok "Convivencia con ClamTk establecida en 'unify_menu' (ClamTk sigue disponible en el menú de aplicaciones)."
+  else
+    cg_desktop_undivert_clamtk
+    cg_log_ok "Convivencia con ClamTk establecida en 'keep_both' (ambas aplicaciones y menús contextuales visibles)."
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# Instalación integral de menús contextuales (5 gestores + coexistencia ClamTk)
 # ------------------------------------------------------------------------------
 cg_desktop_menus_install() {
   cg_init_paths
@@ -326,8 +526,12 @@ cg_desktop_menus_install() {
   prefix="${CG_ROOT_PREFIX:-}"
   prefix="${prefix%/}"
 
-  # 1. Ocultar entradas contextuales duplicadas de ClamTk si ya estuviera instalado
-  cg_desktop_divert_clamtk
+  # 1. Respetar política de coexistencia elegida por el usuario (ADR-025)
+  if [[ "${CG_CLAMTK_COEXIST_MODE:-keep_both}" == "unify_menu" ]]; then
+    cg_desktop_divert_clamtk
+  else
+    cg_desktop_undivert_clamtk
+  fi
 
   # 2. Cinnamon / Nemo
   local nemo_tpl=""

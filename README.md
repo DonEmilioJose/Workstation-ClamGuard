@@ -36,7 +36,24 @@ Mientras que una instalación convencional de ClamAV suele dejar `clamav-daemon`
 
 ## 2. Instrucciones de Ejecución a Nivel Usuario
 
-### 2.1 Instalación y Puesta en Marcha (Administrador / `sudo`)
+### 2.1 Instalación y Puesta en Marcha
+
+#### Opción A — Instalación verificada en 1 línea (`curl` + firma SSH Ed25519)
+
+Descarga el paquete oficial como usuario sin privilegios, verifica la firma criptográfica SSH Ed25519 (`SHA256:0oCgy6BZDlFENxXA3WXUBJ3Bd42svFrKPJ0OtD0dfk0`) en modo *fail-closed* y solo entonces solicita `sudo` para instalar:
+
+```bash
+# Canal estable (recomendado — autodetección de hardware y rol office)
+curl -fsSL https://raw.githubusercontent.com/DonEmilioJose/Workstation-ClamGuard/main/install.sh | bash
+
+# Con opciones personalizadas (ej. rol dev o canal beta firmado)
+curl -fsSL https://raw.githubusercontent.com/DonEmilioJose/Workstation-ClamGuard/main/install.sh | bash -s -- --profile auto --role dev
+curl -fsSL https://raw.githubusercontent.com/DonEmilioJose/Workstation-ClamGuard/main/install.sh | bash -s -- --channel beta
+```
+
+*(Opción auditable en 2 pasos: descarga primero el instalador con `curl -fsSLO https://raw.githubusercontent.com/DonEmilioJose/Workstation-ClamGuard/main/install.sh`, revísalo con `less install.sh` y ejecútalo con `bash install.sh`).*
+
+#### Opción B — Instalación desde el repositorio clonado (`git`)
 
 1. **Clonar el repositorio y diagnosticar el equipo (sin `root`):**
 
@@ -60,6 +77,8 @@ sudo ./bin/clamguard install --profile auto --role office
 sudo ./bin/clamguard install --profile auto --role dev --yes
 sudo ./bin/clamguard install --profile ligero --role strict --yes
 ```
+
+> **Convivencia respetuosa con `ClamTk`:** Si tu equipo ya cuenta con `ClamTk`, ambos comparten el motor `ClamAV®` y pueden coexistir sin interferencias. Durante la instalación interactiva se muestra una comparativa neutral y puedes elegir mantener ambos menús visibles (`keep_both`, predeterminado) o unificar el menú contextual en `Workstation-ClamGuard` de forma 100 % reversible (`unify_menu`), sin eliminar `ClamTk` ni modificar tus tareas de `crontab`. Además, `~/.clamtk/viruses` y `~/.clamtk/db` quedan protegidos automáticamente de escaneos generales. Puedes cambiar esta preferencia en cualquier momento con `clamguard clamtk-coexist mode <keep_both|unify_menu>` o desde la pestaña *Historial y Preferencias* del Centro de Control.
 
 > **Nota sobre consumo de RAM:** Si el equipo tiene ≤ 8 GiB de RAM o funciona en batería, `--profile auto` selecciona **`ligero`** y detiene/deshabilita explícitamente `clamav-daemon` y `clamav-clamonacc` tras la instalación APT para mantener **`0 MB` de RAM en reposo**.
 
@@ -207,6 +226,9 @@ clamguard update --check [--cached]      # Consulta si hay actualizaciones dispo
 clamguard update --verify-key            # Contrasta manualmente tu llave pública local con la publicada en GitHub
 clamguard update                         # Descarga, verifica firma SSH y actualiza en 1 paso sin contraseña (Polkit Nivel 1)
 clamguard update --mode notify           # Configura política: notify (default) | unattended | manual (Polkit Nivel 3)
+clamguard update --channel stable        # Configura canal oficial: stable (default) | beta (Polkit Nivel 3)
+clamguard clamtk-coexist status          # Consulta estado de convivencia con ClamTk y tareas crontab (solo lectura)
+clamguard clamtk-coexist mode keep_both  # Cambia convivencia: keep_both | unify_menu (Polkit Nivel 3, reversible)
 
 # Actualización manual de firmas oficiales y feeds adicionales
 sudo clamguard signatures update

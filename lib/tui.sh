@@ -284,7 +284,7 @@ cg_tui_main() {
         _cg_tui_pause
         ;;
       13)
-        printf 'Actualización (modo actual: %s) — 1) Comprobar ahora  2) Actualizar ahora (1 paso)  3) Configurar modo  4) Verificar llave pública : ' "${CG_AUTO_UPDATE_MODE:-notify}"
+        printf 'Actualización (modo: %s | canal: %s) — 1) Comprobar  2) Actualizar  3) Modo  4) Verificar llave  5) Canal (stable/beta)  6) Convivencia ClamTk : ' "${CG_AUTO_UPDATE_MODE:-notify}" "${CG_UPDATE_CHANNEL:-stable}"
         IFS= read -r sub || break
         sub="${sub%$'\r'}"
         case "$sub" in
@@ -298,6 +298,20 @@ cg_tui_main() {
             ;;
           4|verify|verify-key)
             cg_cmd_update --verify-key || true
+            ;;
+          5|channel)
+            printf 'Canal de actualizaciones [stable / beta]: '
+            IFS= read -r arg || break
+            arg="${arg%$'\r'}"
+            [[ -n "$arg" ]] && { cg_cmd_update --channel "$arg" || true; }
+            ;;
+          6|clamtk)
+            cg_clamtk_print_comparison || true
+            cg_clamtk_coexist_status || true
+            printf 'Cambiar convivencia [keep_both / unify_menu] (Enter para mantener): '
+            IFS= read -r arg || break
+            arg="${arg%$'\r'}"
+            [[ -n "$arg" ]] && { cg_clamtk_coexist_set_mode "$arg" || true; }
             ;;
           *)       cg_log_warn "Opción de actualización no reconocida." ;;
         esac

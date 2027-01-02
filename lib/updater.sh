@@ -80,9 +80,11 @@ cg_about_show() {
     shift
   done
 
+  cg_load_config
   cg_read_build_info
-  local short_commit
+  local short_commit eff_ch
   short_commit="$(cg_format_short_commit "$CG_BUILD_COMMIT")"
+  eff_ch="$(_cg_effective_update_channel)"
   local notice="Workstation-ClamGuard es un proyecto independiente de código abierto y no está afiliado, patrocinado ni respaldado oficialmente por Cisco Systems, Inc. ni por Cisco Talos. ClamAV® es una marca registrada de Cisco Systems, Inc."
 
   if [[ "$json_mode" == "true" ]]; then
@@ -90,6 +92,7 @@ cg_about_show() {
     printf '  "name": "%s",\n' "$(cg_json_escape "$CG_APP_NAME")"
     printf '  "version": "%s",\n' "$(cg_json_escape "$CG_BUILD_VERSION")"
     printf '  "commit": "%s",\n' "$(cg_json_escape "$CG_BUILD_COMMIT")"
+    printf '  "channel": "%s",\n' "$(cg_json_escape "$eff_ch")"
     printf '  "build_date": "%s",\n' "$(cg_json_escape "$CG_BUILD_DATE_ISO")"
     printf '  "license": "%s",\n' "$(cg_json_escape "$CG_LICENSE_SPDX")"
     printf '  "repo_url": "%s",\n' "$(cg_json_escape "$CG_REPO_URL")"
@@ -101,7 +104,7 @@ cg_about_show() {
   fi
 
   printf '%s=== %s v%s ===%s\n' "${CG_CLR_BOLD}" "$CG_APP_NAME" "$CG_BUILD_VERSION" "${CG_CLR_RESET}"
-  printf '  Compilación:  %s (%s)\n' "$short_commit" "$CG_BUILD_DATE_ISO"
+  printf '  Compilación:  %s (%s) [canal: %s]\n' "$short_commit" "$CG_BUILD_DATE_ISO" "$eff_ch"
   printf '  Licencia:     GNU General Public License v2.0 or later (%s)\n' "$CG_LICENSE_SPDX"
   printf '  Repositorio:  %s\n' "$CG_REPO_URL"
   printf '  Firma SSH:    %s (%s)\n' "$CG_OFFICIAL_SIGNER_PRINCIPAL" "$CG_OFFICIAL_SIGNER_FINGERPRINT"
@@ -147,15 +150,34 @@ _cg_updater_release_base_url() {
   fi
 }
 
+_cg_effective_update_channel() {
+  if [[ "${CG_UPDATE_CHANNEL:-stable}" == "beta" ]]; then
+    printf 'beta\n'
+  else
+    printf 'stable\n'
+  fi
+}
+
+_cg_effective_target_branch() {
+  local eff_ch
+  eff_ch="$(_cg_effective_update_channel)"
+  if [[ "$eff_ch" == "beta" && "${CG_REPO_BRANCH:-main}" == "main" ]]; then
+    printf 'beta\n'
+  else
+    printf '%s\n' "${CG_REPO_BRANCH:-main}"
+  fi
+}
+
 _cg_updater_tree_raw_base_url() {
   if [[ -n "${CG_TREE_RAW_BASE_URL:-}" ]]; then
     printf '%s\n' "${CG_TREE_RAW_BASE_URL%/}"
     return 0
   fi
   if [[ -z "${CG_RELEASE_BASE_URL:-}" ]]; then
-    local gh_slug=""
+    local gh_slug="" target_br=""
+    target_br="$(_cg_effective_target_branch)"
     if gh_slug="$(_cg_updater_github_slug)"; then
-      printf 'https://raw.githubusercontent.com/%s/%s\n' "$gh_slug" "${CG_REPO_BRANCH:-main}"
+      printf 'https://raw.githubusercontent.com/%s/%s\n' "$gh_slug" "$target_br"
       return 0
     fi
   fi
@@ -168,9 +190,10 @@ _cg_updater_tree_archive_url() {
     return 0
   fi
   if [[ -z "${CG_RELEASE_BASE_URL:-}" ]]; then
-    local gh_slug=""
+    local gh_slug="" target_br=""
+    target_br="$(_cg_effective_target_branch)"
     if gh_slug="$(_cg_updater_github_slug)"; then
-      printf 'https://github.com/%s/archive/refs/heads/%s.tar.gz\n' "$gh_slug" "${CG_REPO_BRANCH:-main}"
+      printf 'https://github.com/%s/archive/refs/heads/%s.tar.gz\n' "$gh_slug" "$target_br"
       return 0
     fi
   fi
@@ -269,14 +292,19 @@ _cg_update_fetch_remote_release_info() {
   local _REL_VERSION="" _REL_TAG="" _REL_TREE_ID="" _REL_COMMIT="" _REL_CHANNEL="" _REL_DATE_ISO="" _REL_TARBALL=""
   local _TREE_VERSION="" _TREE_TAG="" _TREE_TREE_ID="" _TREE_COMMIT="" _TREE_CHANNEL="" _TREE_DATE_ISO="" _TREE_TARBALL=""
 
-  if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
-    tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null || true)"
-    if [[ -n "$tmp_rel" ]]; then
-      if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" "$max_sec" \
-         && _cg_parse_release_info_file "$tmp_rel" _REL; then
-        rel_ok="true"
+  local eff_ch=""
+  eff_ch="$(_cg_effective_update_channel)"
+
+  if [[ "$eff_ch" != "beta" || -n "${CG_RELEASE_BASE_URL:-}" ]]; then
+    if [[ -n "${CG_RELEASE_BASE_URL:-}" || -z "${CG_TREE_RAW_BASE_URL:-}" ]]; then
+      tmp_rel="$(mktemp "${TMPDIR:-/tmp}/cg_relinfo.XXXXXX" 2>/dev/null || true)"
+      if [[ -n "$tmp_rel" ]]; then
+        if _cg_http_fetch_url "${base_url}/RELEASE_INFO" "$tmp_rel" "$max_sec" \
+           && _cg_parse_release_info_file "$tmp_rel" _REL; then
+          rel_ok="true"
+        fi
+        rm -f "$tmp_rel" 2>/dev/null || true
       fi
-      rm -f "$tmp_rel" 2>/dev/null || true
     fi
   fi
 
@@ -495,7 +523,7 @@ cg_release_pack() {
 
   # Copiar EXCLUSIVAMENTE artefactos productivos (Firewall estricto: jamás .git, .dev_cache ni .agents)
   local item
-  for item in bin lib etc desktop plugins.d tests LICENSE README.md .gitignore .gitattributes; do
+  for item in bin lib etc desktop plugins.d tests install.sh LICENSE README.md .gitignore .gitattributes; do
     if [[ -e "${repo_root}/${item}" ]]; then
       cp -a "${repo_root}/${item}" "${pkg_dir}/${item}"
     fi
@@ -529,9 +557,16 @@ CG_REL_TARBALL="${tar_name}"
 EOF
   chmod 0644 "${abs_out}/RELEASE_INFO"
 
+  local -a sum_targets=(RELEASE_INFO "$tar_name")
+  if [[ -f "${repo_root}/install.sh" && ! -L "${repo_root}/install.sh" ]]; then
+    cp -f "${repo_root}/install.sh" "${abs_out}/install.sh"
+    chmod 0755 "${abs_out}/install.sh"
+    sum_targets+=(install.sh)
+  fi
+
   (
     cd "$abs_out"
-    sha256sum RELEASE_INFO "$tar_name" > SHA256SUMS
+    sha256sum "${sum_targets[@]}" > SHA256SUMS
   )
   chmod 0644 "${abs_out}/SHA256SUMS"
 
@@ -573,7 +608,7 @@ cg_generate_tree_manifest() {
         rel_files+=("$f")
       done < <(find "$d" -type f -print0 2>/dev/null)
     done
-    for f in LICENSE README.md .gitignore .gitattributes; do
+    for f in install.sh LICENSE README.md .gitignore .gitattributes; do
       [[ -f "$f" && ! -L "$f" ]] && rel_files+=("$f")
     done
     (( ${#rel_files[@]} > 0 )) || exit 1
@@ -685,7 +720,7 @@ EOF
 # Auto-generado por Workstation-ClamGuard `clamguard sign-tree --install-hook` (ADR-023)
 set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-if git diff --cached --name-only | grep -Eq '^(bin/|lib/|etc/|desktop/|plugins\.d/|LICENSE$|README\.md$|\.gitignore$|\.gitattributes$)'; then
+if git diff --cached --name-only | grep -Eq '^(bin/|lib/|etc/|desktop/|plugins\.d/|install\.sh$|LICENSE$|README\.md$|\.gitignore$|\.gitattributes$)'; then
   "${REPO_ROOT}/bin/clamguard" sign-tree --repo-dir "$REPO_ROOT"
   git add "${REPO_ROOT}/etc/MANIFEST.sha256" "${REPO_ROOT}/etc/MANIFEST.sha256.sshsig" "${REPO_ROOT}/etc/RELEASE_INFO"
 fi
@@ -1409,6 +1444,10 @@ cg_update_check() {
   local ttl_h="${CG_UPDATE_CHECK_TTL_HOURS:-6}"
   [[ "$ttl_h" =~ ^[0-9]+$ ]] || ttl_h=6
 
+  local eff_ch eff_br
+  eff_ch="$(_cg_effective_update_channel)"
+  eff_br="$(_cg_effective_target_branch)"
+
   if [[ "$json_mode" == "true" ]]; then
     printf '{\n'
     printf '  "ok": true,\n'
@@ -1416,13 +1455,14 @@ cg_update_check() {
     printf '  "update_available": %s,\n' "$update_avail"
     printf '  "ssh_signers_configured": %s,\n' "$ssh_signers_ok"
     printf '  "auto_update_mode": "%s",\n' "$(cg_json_escape "${CG_AUTO_UPDATE_MODE:-notify}")"
+    printf '  "channel": "%s",\n' "$(cg_json_escape "$eff_ch")"
     printf '  "ttl_hours": %s,\n' "$ttl_h"
     printf '  "checked_epoch": %s,\n' "$checked_epoch"
     printf '  "from_cache": %s,\n' "$from_cache"
     printf '  "version": "%s",\n' "$(cg_json_escape "$CG_BUILD_VERSION")"
     printf '  "local_commit": "%s",\n' "$(cg_json_escape "$CG_BUILD_COMMIT")"
     printf '  "remote_commit": "%s",\n' "$(cg_json_escape "$remote_commit")"
-    printf '  "branch": "%s",\n' "$(cg_json_escape "$CG_REPO_BRANCH")"
+    printf '  "branch": "%s",\n' "$(cg_json_escape "$eff_br")"
     printf '  "repo_url": "%s"\n' "$(cg_json_escape "$CG_REPO_URL")"
     printf '}\n'
     return 0
@@ -1809,6 +1849,40 @@ cg_update_apply() {
 # ------------------------------------------------------------------------------
 # Gestión de modo de auto-actualización y orquestador periódico --cron (ADR-021)
 # ------------------------------------------------------------------------------
+cg_update_set_channel() {
+  local ch="${1:-}"
+  case "$ch" in
+    stable|beta) ;;
+    *)
+      cg_log_error "Canal de actualizaciones inválido: '${ch}'. Usa: stable | beta."
+      return 64
+      ;;
+  esac
+
+  if ! cg_is_root; then
+    local helper=""
+    if declare -F _cg_resolve_admin_pkexec_helper >/dev/null 2>&1 \
+       && helper="$(_cg_resolve_admin_pkexec_helper 2>/dev/null)" \
+       && { command -v pkexec >/dev/null 2>&1 || command -v sudo >/dev/null 2>&1; }; then
+      cg_exec_elevated admin "$helper" update-set-channel "$ch"
+      return $?
+    fi
+    cg_require_root "update --channel" || return 1
+  fi
+
+  cg_init_paths
+  if declare -F cg_ensure_config_initialized >/dev/null 2>&1; then
+    cg_ensure_config_initialized
+  fi
+  cg_set_config_key "$CG_CONFIG_FILE" "CG_UPDATE_CHANNEL" "$ch"
+  CG_UPDATE_CHANNEL="$ch"
+
+  rm -f "$CG_UPDATE_CACHE_FILE" "$(_cg_update_user_cache_file)" "$CG_UPDATE_NOTIFIED_FILE" 2>/dev/null || true
+  cg_log_ok "Canal de actualizaciones establecido en '${ch}' (rama objetivo: $(_cg_effective_target_branch))."
+  cg_update_refresh_cache --quiet >/dev/null 2>&1 || true
+  return 0
+}
+
 cg_update_set_mode() {
   local mode="${1:-}"
   case "$mode" in

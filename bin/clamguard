@@ -78,7 +78,7 @@ Uso:
   clamguard <subcomando> [opciones]
 
 Subcomandos disponibles:
-  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--reset-defaults] [--yes] [--skip-apt-if-present]
+  install [--profile ligero|realtime|auto] [--role dev|office|strict] [--clamtk-coexist keep_both|unify_menu] [--reset-defaults] [--yes] [--skip-apt-if-present]
       Instala o actualiza la suite preservando configuración existente (--reset-defaults respalda en .bak y restaura valores de fábrica; --skip-apt-if-present omite APT si ya están instalados).
 
   uninstall [--purge-config] [--purge-quarantine]
@@ -123,8 +123,11 @@ Subcomandos disponibles:
   self-test
       Prueba E2E segura con clamav-testfiles (EICAR) en sandbox temporal.
 
-  update [--check [--cached]|--refresh-cache [--quiet]|--verify-key|--apply|--cron|--mode <notify|unattended|manual>] [--allow-unsigned] [--json]
-      Comprueba con caché TTL ultraligera, verifica la llave pública oficial o aplica actualizaciones HTTPS firmadas SSH sin contraseña ni git.
+  update [--check [--cached]|--refresh-cache [--quiet]|--verify-key|--apply|--cron|--mode <notify|unattended|manual>|--channel <stable|beta>] [--allow-unsigned] [--json]
+      Comprueba con caché TTL ultraligera, verifica la llave pública oficial, cambia canal (stable/beta) o aplica actualizaciones HTTPS firmadas SSH sin contraseña ni git.
+
+  clamtk-coexist <status [--json] | info | mode <keep_both|unify_menu>>
+      Muestra la comparativa neutral ClamTk/ClamGuard o ajusta la convivencia de menús contextuales sin desinstalar ClamTk.
 
   release-pack [--version X.Y.Z] [--tag vX.Y.Z] [--out-dir DIR] [--sign-key PATH]
       (Desarrollador) Empaqueta y firma con OpenSSH (-Y sign) los artefactos para GitHub Releases (.tar.gz, RELEASE_INFO, SHA256SUMS, SHA256SUMS.sshsig).
@@ -307,6 +310,9 @@ cg_cmd_status() {
   if declare -F cg_ephemeral_clamd_query >/dev/null 2>&1; then
     cg_ephemeral_clamd_query
   fi
+  if declare -F cg_clamtk_detect_status >/dev/null 2>&1; then
+    cg_clamtk_detect_status
+  fi
   local last_scan
   last_scan="$(cg_query_last_scan)"
 
@@ -406,6 +412,7 @@ cg_cmd_status() {
     printf '  },\n'
     printf '  "auto_update": {\n'
     printf '    "mode": "%s",\n' "$(cg_json_escape "${CG_AUTO_UPDATE_MODE:-notify}")"
+    printf '    "channel": "%s",\n' "$(cg_json_escape "${CG_UPDATE_CHANNEL:-stable}")"
     printf '    "ttl_hours": %s,\n' "${CG_UPDATE_CHECK_TTL_HOURS:-6}"
     printf '    "update_available": %s,\n' "$(cg_json_bool "${CG_UPD_AVAILABLE:-false}")"
     printf '    "remote_commit": "%s",\n' "$(cg_json_escape "${CG_UPD_REMOTE_COMMIT:-}")"
@@ -418,6 +425,14 @@ cg_cmd_status() {
     printf '    "idle_remaining_sec": %s,\n' "${CG_EPH_IDLE_REMAINING_SEC:-0}"
     printf '    "idle_limit_min": %s,\n' "${CG_EPH_IDLE_LIMIT_MIN:-10}"
     printf '    "reason": "%s"\n' "$(cg_json_escape "${CG_EPH_REASON:-idle}")"
+    printf '  },\n'
+    printf '  "clamtk": {\n'
+    printf '    "installed": %s,\n' "$(cg_json_bool "${CG_CLAMTK_INSTALLED:-false}")"
+    printf '    "coexist_mode": "%s",\n' "$(cg_json_escape "${CG_CLAMTK_COEXIST_EFFECTIVE:-keep_both}")"
+    printf '    "diverted": %s,\n' "$(cg_json_bool "${CG_CLAMTK_DIVERTED:-false}")"
+    printf '    "user_vault": %s,\n' "$(cg_json_bool "${CG_CLAMTK_HAS_USER_VAULT:-false}")"
+    printf '    "cron_scan": %s,\n' "$(cg_json_bool "${CG_CLAMTK_HAS_CRON_SCAN:-false}")"
+    printf '    "cron_defs": %s\n' "$(cg_json_bool "${CG_CLAMTK_HAS_CRON_DEFS:-false}")"
     printf '  },\n'
     printf '  "last_scan": "%s"\n' "$(cg_json_escape "$last_scan")"
     printf '}\n'
@@ -1187,6 +1202,7 @@ cg_cmd_update() {
   local if_stale="false"
   local allow_unsigned="false"
   local target_mode=""
+  local target_channel=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1206,6 +1222,15 @@ cg_cmd_update() {
       --mode=*)
         action="set-mode"
         target_mode="${1#*=}"
+        ;;
+      --channel)
+        action="set-channel"
+        shift
+        target_channel="${1:-}"
+        ;;
+      --channel=*)
+        action="set-channel"
+        target_channel="${1#*=}"
         ;;
       --allow-unsigned) allow_unsigned="true" ;;
       --json)           json_mode="true" ;;
@@ -1243,6 +1268,9 @@ cg_cmd_update() {
       ;;
     set-mode)
       cg_update_set_mode "$target_mode"
+      ;;
+    set-channel)
+      cg_update_set_channel "$target_channel"
       ;;
     apply)
       if [[ "$allow_unsigned" == "true" ]]; then
@@ -1346,6 +1374,19 @@ main() {
       ;;
     sign-tree)
       cg_sign_tree "$@"
+      ;;
+    clamtk-coexist)
+      local _ct_sub="${1:-status}"
+      shift || true
+      case "$_ct_sub" in
+        status) cg_clamtk_coexist_status "$@" ;;
+        info)   cg_clamtk_print_comparison ;;
+        mode)   cg_clamtk_coexist_set_mode "${1:-}" ;;
+        *)
+          cg_log_error "Uso: clamguard clamtk-coexist <status [--json] | info | mode <keep_both|unify_menu>>"
+          return 64
+          ;;
+      esac
       ;;
     ephemeral-clamd)
       local _eph_sub="${1:-status}"

@@ -98,6 +98,8 @@ source "${CG_LIB_DIR}/pause.sh"
 source "${CG_LIB_DIR}/whitelist.sh"
 # shellcheck source=lib/scanner.sh
 source "${CG_LIB_DIR}/scanner.sh"
+# shellcheck source=lib/desktop_menus.sh
+[[ -f "${CG_LIB_DIR}/desktop_menus.sh" ]] && source "${CG_LIB_DIR}/desktop_menus.sh"
 # shellcheck source=lib/plugins.sh
 source "${CG_LIB_DIR}/plugins.sh"
 # shellcheck source=lib/paths_exclusions.sh
@@ -238,6 +240,14 @@ case "$ACTION" in
   update-set-mode)
     [[ $# -eq 1 ]] || { cg_log_error "Uso: update-set-mode <notify|unattended|manual>"; exit 64; }
     cg_update_set_mode "$1"
+    ;;
+  update-set-channel)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: update-set-channel <stable|beta>"; exit 64; }
+    cg_update_set_channel "$1"
+    ;;
+  clamtk-coexist-mode)
+    [[ $# -eq 1 ]] || { cg_log_error "Uso: clamtk-coexist-mode <keep_both|unify_menu>"; exit 64; }
+    cg_clamtk_coexist_set_mode "$1"
     ;;
   exclusions-add)
     [[ $# -ge 2 && $# -le 3 ]] || { cg_log_error "Uso: exclusions-add <SCOPE> <B64URL_PATTERN> [B64URL_LABEL]"; exit 64; }

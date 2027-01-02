@@ -1061,7 +1061,7 @@ def format_short_commit(val: str, default: str = "unknown") -> str:
 
 
 def read_build_metadata(paths: GuardPaths) -> tuple:
-    ver = "1.0.0"
+    ver = "1.0.1"
     commit = "unknown"
     candidates = (
         Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
@@ -1138,6 +1138,9 @@ def parse_update_state(paths: GuardPaths) -> dict:
     mode = cfg.get("CG_AUTO_UPDATE_MODE", "notify")
     if mode not in ("notify", "unattended", "manual"):
         mode = "notify"
+    channel = cfg.get("CG_UPDATE_CHANNEL", "stable")
+    if channel not in ("stable", "beta"):
+        channel = "stable"
     try:
         ttl_hours = int(cfg.get("CG_UPDATE_CHECK_TTL_HOURS", "6") or "6")
     except ValueError:
@@ -1180,6 +1183,7 @@ def parse_update_state(paths: GuardPaths) -> dict:
     is_fresh = bool(best_epoch > 0 and 0 <= (now - best_epoch) < ttl_hours * 3600)
     return {
         "mode": mode,
+        "channel": channel,
         "ttl_hours": ttl_hours,
         "checked_epoch": best_epoch,
         "checked_iso": best_data.get("CG_UPD_CHECKED_ISO", "never"),
@@ -1598,6 +1602,16 @@ class StateManager:
             "jobs": jobs,
             "user_prefs": user_prefs,
             "update_info": parse_update_state(self.paths),
+            "clamtk": base.get(
+                "clamtk",
+                {
+                    "installed": False,
+                    "coexist_mode": "keep_both",
+                    "diverted": False,
+                    "cron_scan": False,
+                    "cron_defs": False,
+                },
+            ),
             "history_count": len(history),
         }
         snap["tooltip"] = compute_tooltip(snap)
@@ -2719,15 +2733,63 @@ class ControlCenterWindow:
         btn_apply_upd_mode.connect("clicked", self._on_apply_auto_update_mode)
         upd_grid.attach(btn_apply_upd_mode, 2, 0, 1, 1)
 
+        upd_grid.attach(Gtk.Label(label="Canal de versiones:", xalign=0.0), 0, 1, 1, 1)
+        self.cmb_update_channel = Gtk.ComboBoxText()
+        for k, v in (
+            ("stable", "Estable (stable — recomendado)"),
+            ("beta", "Pre-lanzamiento (beta — pruebas firmadas)"),
+        ):
+            self.cmb_update_channel.append(k, v)
+        self.cmb_update_channel.set_active_id("stable")
+        upd_grid.attach(self.cmb_update_channel, 1, 1, 1, 1)
+
+        btn_apply_upd_ch = Gtk.Button(label="Aplicar canal")
+        btn_apply_upd_ch.connect("clicked", self._on_apply_update_channel)
+        upd_grid.attach(btn_apply_upd_ch, 2, 1, 1, 1)
+
         btn_verify_key = Gtk.Button(label="Verificar llave pública…")
         btn_verify_key.set_tooltip_text(
             "Comprueba manualmente si la llave pública SSH instalada coincide con la publicada en el repositorio oficial"
         )
         btn_verify_key.connect("clicked", lambda *_: self.app.verify_public_key_dialog(parent=self.window))
-        upd_grid.attach(btn_verify_key, 0, 1, 2, 1)
+        upd_grid.attach(btn_verify_key, 0, 2, 2, 1)
 
         upd_frame.add(upd_grid)
         vbox.pack_start(upd_frame, False, False, 0)
+
+        # Coexistencia respetuosa con ClamTk (Polkit Nivel 3 — ADR-025, 0 pop-ups automáticos)
+        self.clamtk_frame = Gtk.Frame(label="Coexistencia con ClamTk (Política del Sistema — Polkit)")
+        self.clamtk_frame.set_no_show_all(True)
+        ctk_grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        ctk_grid.set_border_width(10)
+
+        ctk_grid.attach(Gtk.Label(label="Menú contextual:", xalign=0.0), 0, 0, 1, 1)
+        self.cmb_clamtk_coexist = Gtk.ComboBoxText()
+        for k, v in (
+            ("keep_both", "Mantener ambas aplicaciones y menús visibles (recomendado)"),
+            ("unify_menu", "Unificar menú contextual en ClamGuard (reversible, ClamTk intacto)"),
+        ):
+            self.cmb_clamtk_coexist.append(k, v)
+        self.cmb_clamtk_coexist.set_active_id("keep_both")
+        ctk_grid.attach(self.cmb_clamtk_coexist, 1, 0, 1, 1)
+
+        btn_apply_ctk = Gtk.Button(label="Aplicar convivencia")
+        btn_apply_ctk.connect("clicked", self._on_apply_clamtk_coexist)
+        ctk_grid.attach(btn_apply_ctk, 2, 0, 1, 1)
+
+        self.lbl_clamtk_cron = Gtk.Label(xalign=0.0)
+        self.lbl_clamtk_cron.set_line_wrap(True)
+        self.lbl_clamtk_cron.set_no_show_all(True)
+        ctk_grid.attach(self.lbl_clamtk_cron, 0, 1, 3, 1)
+
+        btn_ctk_info = Gtk.Button(label="Ver comparativa ClamTk / ClamGuard…")
+        btn_ctk_info.connect("clicked", self._on_show_clamtk_comparison)
+        ctk_grid.attach(btn_ctk_info, 0, 2, 2, 1)
+
+        ctk_grid.show_all()
+        self.clamtk_frame.add(ctk_grid)
+        self.clamtk_frame.set_visible(False)
+        vbox.pack_start(self.clamtk_frame, False, False, 0)
 
         self.notebook.append_page(vbox, Gtk.Label(label="Historial y Preferencias"))
 
@@ -2763,6 +2825,40 @@ class ControlCenterWindow:
         mode = self.cmb_auto_update_mode.get_active_id() or "notify"
         self.app.run_admin_action("update-set-mode", mode, parent=self.window)
 
+    def _on_apply_update_channel(self, _btn):
+        ch = self.cmb_update_channel.get_active_id() or "stable"
+        self.app.run_admin_action("update-set-channel", ch, parent=self.window)
+
+    def _on_apply_clamtk_coexist(self, _btn):
+        mode = self.cmb_clamtk_coexist.get_active_id() or "keep_both"
+        self.app.run_admin_action("clamtk-coexist-mode", mode, parent=self.window)
+
+    def _on_show_clamtk_comparison(self, _btn):
+        body = (
+            "ClamTk y Workstation-ClamGuard son proyectos independientes que comparten "
+            "el mismo motor antivirus (ClamAV®) y las mismas bases de firmas del sistema "
+            "(/var/lib/clamav), por lo que pueden convivir sin interferencias en el mismo equipo.\n\n"
+            "• ClamTk: interfaz gráfica ligera orientada a análisis puntuales bajo demanda, "
+            "programación individual por usuario (crontab) y cuarentena personal en ~/.clamtk/viruses.\n"
+            "• Workstation-ClamGuard: orquestador multiusuario de sistema con perfiles adaptativos "
+            "(ligero con caché efímera en RAM / realtime), cuarentena transaccional TSV v1 (/var/quarantine/clamguard), "
+            "protección automática USB/LUKS, políticas Polkit y bandeja de estado en vivo.\n\n"
+            "Protección mutua automática:\n"
+            "• Las carpetas ~/.clamtk/viruses y ~/.clamtk/db quedan excluidas de los escaneos generales "
+            "de ClamGuard para preservar tu historial y restauración en ClamTk.\n"
+            "• ClamGuard nunca modifica tus tareas programadas (crontab) ni elimina ClamTk."
+        )
+        dlg = Gtk.MessageDialog(
+            transient_for=self.window,
+            flags=0,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text="Comparativa: ClamTk y Workstation-ClamGuard",
+        )
+        dlg.format_secondary_text(body)
+        dlg.run()
+        dlg.destroy()
+
     def update_from_snapshot(self, snap: dict):
         state = snap["shield_state"]
         icon_path = snap["icon_path"]
@@ -2785,8 +2881,10 @@ class ControlCenterWindow:
         if prof == "ligero" and eph.get("active"):
             rem_min = max(1, (int(eph.get("idle_remaining_sec", 0)) + 59) // 60)
             prof_disp = f"{prof} (caché RAM · {rem_min}m)"
+        upd_info = snap.get("update_info", {})
+        ch_badge = "   |   [Canal BETA]" if upd_info.get("channel") == "beta" else ""
         self.lbl_state_sub.set_text(
-            f"Perfil activo: {prof_disp}   |   Rol: {role}   |   Firmas: {sig_txt}"
+            f"Perfil activo: {prof_disp}   |   Rol: {role}   |   Firmas: {sig_txt}{ch_badge}"
         )
         self.btn_ack_threat.set_visible(state == "threat")
 
@@ -2797,7 +2895,6 @@ class ControlCenterWindow:
             ms_lbl.set_tooltip_text(txt)
 
         # Banner actualización disponible (ADR-021 — sin alterar escudo verde)
-        upd_info = snap.get("update_info", {})
         if upd_info.get("update_available"):
             rem_short = format_short_commit(upd_info.get("remote_commit") or "", "")
             self.lbl_update_banner.set_markup(
@@ -2811,6 +2908,36 @@ class ControlCenterWindow:
         if getattr(self, "cmb_auto_update_mode", None) is not None:
             if self.cmb_auto_update_mode.get_active_id() != upd_mode:
                 self.cmb_auto_update_mode.set_active_id(upd_mode)
+
+        upd_channel = upd_info.get("channel", "stable")
+        if getattr(self, "cmb_update_channel", None) is not None:
+            if self.cmb_update_channel.get_active_id() != upd_channel:
+                self.cmb_update_channel.set_active_id(upd_channel)
+
+        clamtk_info = snap.get("clamtk", {})
+        if getattr(self, "clamtk_frame", None) is not None:
+            ctk_installed = bool(clamtk_info.get("installed", False))
+            self.clamtk_frame.set_visible(ctk_installed)
+            if ctk_installed:
+                ctk_mode = clamtk_info.get("coexist_mode", "keep_both")
+                if ctk_mode not in ("keep_both", "unify_menu"):
+                    ctk_mode = "keep_both"
+                if self.cmb_clamtk_coexist.get_active_id() != ctk_mode:
+                    self.cmb_clamtk_coexist.set_active_id(ctk_mode)
+                cron_parts = []
+                if clamtk_info.get("cron_scan"):
+                    cron_parts.append("escaneo programado")
+                if clamtk_info.get("cron_defs"):
+                    cron_parts.append("actualización de firmas")
+                if cron_parts:
+                    self.lbl_clamtk_cron.set_text(
+                        "Nota informativa (solo lectura): se detectaron tareas programadas de ClamTk en crontab ("
+                        + ", ".join(cron_parts)
+                        + "). ClamGuard no las modifica; puedes revisarlas desde el programador de ClamTk si deseas evitar ejecuciones simultáneas."
+                    )
+                    self.lbl_clamtk_cron.set_visible(True)
+                else:
+                    self.lbl_clamtk_cron.set_visible(False)
 
         # Banner pausa
         pause = snap.get("pause", {})
@@ -3369,7 +3496,7 @@ class TrayApplication:
                 msg = data.get("error") or err.strip() or f"Error consultando el repositorio (rc={rc})."
                 self.show_error("No se pudo comprobar actualizaciones", msg, parent=parent_win)
                 return
-            ver = data.get("version", "1.0.0")
+            ver = data.get("version", "1.0.1")
             loc = format_short_commit(data.get("local_commit"), "unknown")
             rem = format_short_commit(data.get("remote_commit"), "unknown")
             repo_url = data.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard")
@@ -3470,7 +3597,7 @@ class TrayApplication:
         parent_win = parent or (self.control_center.window if self.control_center else None)
         info = {
             "name": "Workstation-ClamGuard",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "commit": "unknown",
             "license": "GPL-2.0-or-later",
             "repo_url": "https://github.com/DonEmilioJose/Workstation-ClamGuard",
@@ -3495,7 +3622,7 @@ class TrayApplication:
         dlg = Gtk.AboutDialog(transient_for=parent_win, modal=True)
         dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
         commit_short = format_short_commit(info.get("commit"), "unknown")
-        dlg.set_version(f"v{info.get('version', '1.0.0')} ({commit_short})")
+        dlg.set_version(f"v{info.get('version', '1.0.1')} ({commit_short})")
         signer_pr = info.get("official_signer", "ercasteran@gmail.com")
         signer_fp = info.get(
             "official_signer_fingerprint",

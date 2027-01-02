@@ -868,6 +868,14 @@ cg_exclusions_collect_for_scope() {
   CG_EFF_EXCL_PATHS=()
   CG_EFF_EXCL_GLOBS=()
 
+  # 0. Respeto técnico mutuo con ClamTk: proteger bóveda ~/.clamtk/viruses y firmas locales ~/.clamtk/db (ADR-025)
+  CG_EFF_EXCL_GLOBS+=(
+    "*/.clamtk/viruses"
+    "*/.clamtk/viruses/*"
+    "*/.clamtk/db"
+    "*/.clamtk/db/*"
+  )
+
   # 1. Exclusiones globales del rol activo
   local pat
   if [[ -n "${CG_ROLE_EXCLUDE_PATTERNS:-}" ]]; then
@@ -905,6 +913,15 @@ _cg_match_scope_verbose() {
   local target_scope="$2"
   CG_MATCH_VERDICT="scan"
   CG_MATCH_RULE=""
+
+  # 0. Protección mutua con ClamTk (~/.clamtk/viruses y ~/.clamtk/db — ADR-025)
+  case "$logical_candidate" in
+    */.clamtk/viruses|*/.clamtk/viruses/*|*/.clamtk/db|*/.clamtk/db/*)
+      CG_MATCH_VERDICT="excluded"
+      CG_MATCH_RULE="builtin:clamtk-coexist"
+      return 0
+      ;;
+  esac
 
   # 1. Comprobar rol activo
   if [[ -n "${CG_ROLE_EXCLUDE_PATTERNS:-}" ]]; then
@@ -1155,6 +1172,7 @@ cg_realtime_sync_clamd_config() {
       printf 'ExcludePath ^/var/tmp/clamguard(/|$)\n'
       printf 'ExcludePath ^/home/\\.ecryptfs(/|$)\n'
       printf 'ExcludePath /\\.Private(/|$)\n'
+      printf 'ExcludePath /\\.clamtk/(viruses|db)(/|$)\n'
 
       local ep esc
       for ep in "${CG_EFF_EXCL_PATHS[@]}"; do
