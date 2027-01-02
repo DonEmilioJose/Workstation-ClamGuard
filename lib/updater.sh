@@ -1547,14 +1547,56 @@ cg_update_apply() {
     fi
   fi
 
-  # Bloqueo exclusivo anti-concurrencia (ADR-021)
+  # Bloqueo exclusivo anti-concurrencia con auto-recuperación de candado huérfano (ADR-021 / ADR-026)
+  _cg_upd_proc_starttime() {
+    local p="${1:-}" raw="" after=""
+    [[ "$p" =~ ^[0-9]+$ && -r "/proc/${p}/stat" ]] || { printf '0\n'; return 0; }
+    raw="$(cat "/proc/${p}/stat" 2>/dev/null || true)"
+    after="${raw##*) }"
+    awk '{print $20}' <<< "$after" 2>/dev/null || printf '0\n'
+  }
+
   local lock_fd=""
-  exec {lock_fd}>"$CG_UPDATE_LOCK_FILE"
+  exec {lock_fd}<>"$CG_UPDATE_LOCK_FILE"
   if ! flock -n "$lock_fd"; then
-    exec {lock_fd}>&-
-    cg_log_warn "Ya existe una actualización de Workstation-ClamGuard en curso."
-    return 29
+    local rec_pid="" rec_st="" cur_st="" lock_ino="" is_orphan="false"
+    if [[ -r "$CG_UPDATE_LOCK_FILE" ]]; then
+      rec_pid="$(awk -F= '$1=="CG_UPD_LOCK_PID"{gsub(/"/,"",$2); print $2; exit}' "$CG_UPDATE_LOCK_FILE" 2>/dev/null || true)"
+      rec_st="$(awk -F= '$1=="CG_UPD_LOCK_STARTTIME"{gsub(/"/,"",$2); print $2; exit}' "$CG_UPDATE_LOCK_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -z "$rec_pid" && -r /proc/locks ]]; then
+      lock_ino="$(stat -c '%i' "$CG_UPDATE_LOCK_FILE" 2>/dev/null || true)"
+      if [[ "$lock_ino" =~ ^[0-9]+$ ]]; then
+        rec_pid="$(awk -v ino=":${lock_ino}$" '$2=="FLOCK" && $6 ~ ino { print $5; exit }' /proc/locks 2>/dev/null || true)"
+      fi
+    fi
+
+    if [[ "$rec_pid" =~ ^[0-9]+$ ]]; then
+      if [[ ! -d "/proc/${rec_pid}" ]]; then
+        is_orphan="true"
+      elif [[ -n "$rec_st" && "$rec_st" != "0" ]]; then
+        cur_st="$(_cg_upd_proc_starttime "$rec_pid")"
+        [[ -n "$cur_st" && "$cur_st" != "0" && "$cur_st" != "$rec_st" ]] && is_orphan="true"
+      fi
+    fi
+
+    if [[ "$is_orphan" == "true" ]]; then
+      exec {lock_fd}>&-
+      cg_log_warn "Detectado candado huérfano en self-update.lock (PID original ${rec_pid} finalizado); regenerando inodo de bloqueo..."
+      rm -f "$CG_UPDATE_LOCK_FILE" 2>/dev/null || true
+      exec {lock_fd}<>"$CG_UPDATE_LOCK_FILE"
+      if ! flock -n "$lock_fd"; then
+        exec {lock_fd}>&-
+        cg_log_error "Ya existe una actualización de Workstation-ClamGuard en curso. Espera a que finalice antes de iniciar otra."
+        return 29
+      fi
+    else
+      exec {lock_fd}>&-
+      cg_log_error "Ya existe una actualización de Workstation-ClamGuard en curso${rec_pid:+ (PID ${rec_pid})}. Espera a que finalice antes de iniciar otra."
+      return 29
+    fi
   fi
+  printf 'CG_UPD_LOCK_PID="%s"\nCG_UPD_LOCK_STARTTIME="%s"\n' "$$" "$(_cg_upd_proc_starttime "$$")" > "$CG_UPDATE_LOCK_FILE" 2>/dev/null || true
 
   local upd_job_id=""
   if declare -F cg_job_create >/dev/null 2>&1; then
@@ -1798,6 +1840,7 @@ cg_update_apply() {
 
   cg_log_step "Instalando nueva versión preservando perfil=${cur_profile} y rol=${cur_role}..."
   local inst_rc=0
+  local self_upd_pid="$$"
   if [[ ! -t 1 ]]; then
     local upd_log=""
     mkdir -p "$CG_LOG_DIR" 2>/dev/null || true
@@ -1806,8 +1849,12 @@ cg_update_apply() {
     else
       upd_log="${CG_RUN_PRIV_TMP_DIR}/self-update.log"
     fi
-    CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
-      "${install_args[@]}" </dev/null >"$upd_log" 2>&1 || inst_rc=$?
+    # Cerrar {lock_fd} en el subshell hijo para impedir herencia de flock hacia clamguard-tray (ADR-026)
+    (
+      exec {lock_fd}>&-
+      CG_SELF_UPDATE_CALLER_PID="$self_upd_pid" "${stage_dir}/repo/bin/clamguard" install \
+        "${install_args[@]}" </dev/null >"$upd_log" 2>&1
+    ) || inst_rc=$?
     if (( inst_rc != 0 )); then
       tail -n 25 "$upd_log" >&2 2>/dev/null || true
       if declare -F cg_notify_send >/dev/null 2>&1; then
@@ -1817,8 +1864,11 @@ cg_update_apply() {
       fi
     fi
   else
-    CG_SELF_UPDATE_CALLER_PID="$$" "${stage_dir}/repo/bin/clamguard" install \
-      "${install_args[@]}" || inst_rc=$?
+    (
+      exec {lock_fd}>&-
+      CG_SELF_UPDATE_CALLER_PID="$self_upd_pid" "${stage_dir}/repo/bin/clamguard" install \
+        "${install_args[@]}"
+    ) || inst_rc=$?
   fi
   rm -rf "$stage_dir"
   exec {lock_fd}>&-

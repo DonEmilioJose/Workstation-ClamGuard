@@ -8,7 +8,7 @@
 readonly _CG_CORE_LOADED=1
 
 CG_APP_NAME="Workstation-ClamGuard"
-CG_VERSION="${CG_VERSION:-1.0.1}"
+CG_VERSION="${CG_VERSION:-1.0.2}"
 CG_LICENSE_SPDX="GPL-2.0-or-later"
 CG_REPO_URL="${CG_REPO_URL:-https://github.com/DonEmilioJose/Workstation-ClamGuard}"
 CG_ISSUES_URL="${CG_ISSUES_URL:-${CG_REPO_URL}/issues}"
@@ -350,11 +350,29 @@ cg_format_short_commit() {
   fi
 }
 
+# Cierra descriptores de archivo heredados (3 <= fd < 250) antes de lanzar
+# demonios desacoplados para evitar fugas de flock/locks (ADR-026).
+cg_close_extra_fds() {
+  local fd_path fd_num
+  local -a extra_fds=()
+  if [[ -d /proc/self/fd ]]; then
+    for fd_path in /proc/self/fd/*; do
+      fd_num="${fd_path##*/}"
+      if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num >= 3 && fd_num < 250 )); then
+        extra_fds+=("$fd_num")
+      fi
+    done
+    for fd_num in "${extra_fds[@]}"; do
+      eval "exec ${fd_num}>&-" 2>/dev/null || true
+    done
+  fi
+}
+
 cg_recommend_github_issue() {
   local action_label="${1:-operación}"
   local rc="${2:-1}"
   local raw_detail="${3:-}"
-  local ver="${CG_VERSION:-1.0.1}"
+  local ver="${CG_VERSION:-1.0.2}"
   local commit="unknown"
   local de="${CG_HW_DESKTOP:-${XDG_CURRENT_DESKTOP:-unknown}}"
 

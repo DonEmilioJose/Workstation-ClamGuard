@@ -1176,6 +1176,8 @@ cg_cmd_tray() {
         cg_log_info "Applet de bandeja ya está en ejecución (PID=${pid})."
         return 0
       fi
+      # Evitar herencia de descriptores abiertos (ej. self-update.lock) hacia el applet (ADR-026)
+      declare -F cg_close_extra_fds >/dev/null 2>&1 && cg_close_extra_fds
       if command -v setsid >/dev/null 2>&1; then
         setsid "$tray_bin" "$@" </dev/null >/dev/null 2>&1 &
       else

@@ -1061,7 +1061,7 @@ def format_short_commit(val: str, default: str = "unknown") -> str:
 
 
 def read_build_metadata(paths: GuardPaths) -> tuple:
-    ver = "1.0.1"
+    ver = "1.0.2"
     commit = "unknown"
     candidates = (
         Path(f"{paths.prefix}/usr/local/share/clamguard/BUILD_INFO"),
@@ -3496,7 +3496,7 @@ class TrayApplication:
                 msg = data.get("error") or err.strip() or f"Error consultando el repositorio (rc={rc})."
                 self.show_error("No se pudo comprobar actualizaciones", msg, parent=parent_win)
                 return
-            ver = data.get("version", "1.0.1")
+            ver = data.get("version", "1.0.2")
             loc = format_short_commit(data.get("local_commit"), "unknown")
             rem = format_short_commit(data.get("remote_commit"), "unknown")
             repo_url = data.get("repo_url", "https://github.com/DonEmilioJose/Workstation-ClamGuard")
@@ -3597,7 +3597,7 @@ class TrayApplication:
         parent_win = parent or (self.control_center.window if self.control_center else None)
         info = {
             "name": "Workstation-ClamGuard",
-            "version": "1.0.1",
+            "version": "1.0.2",
             "commit": "unknown",
             "license": "GPL-2.0-or-later",
             "repo_url": "https://github.com/DonEmilioJose/Workstation-ClamGuard",
@@ -3622,7 +3622,7 @@ class TrayApplication:
         dlg = Gtk.AboutDialog(transient_for=parent_win, modal=True)
         dlg.set_program_name(info.get("name", "Workstation-ClamGuard"))
         commit_short = format_short_commit(info.get("commit"), "unknown")
-        dlg.set_version(f"v{info.get('version', '1.0.1')} ({commit_short})")
+        dlg.set_version(f"v{info.get('version', '1.0.2')} ({commit_short})")
         signer_pr = info.get("official_signer", "ercasteran@gmail.com")
         signer_fp = info.get(
             "official_signer_fingerprint",
@@ -3870,6 +3870,25 @@ class TrayApplication:
                             pass
                     self.run_admin_action("self-update", "--allow-unsigned", parent=parent_win)
                 return
+            if rc == 29:
+                msg_29 = (
+                    sanitize_error_text(err)
+                    or sanitize_error_text(_out)
+                    or (
+                        "Ya existe una actualización de Workstation-ClamGuard en curso. Espera a que finalice."
+                        if action_label == "self-update"
+                        else "Se alcanzó el límite de tareas simultáneas en curso. Espera a que finalice alguna tarea."
+                    )
+                )
+                self.show_error(
+                    "Actualización ya en curso" if action_label == "self-update" else "Cuota de tareas alcanzada",
+                    msg_29,
+                    parent=parent_win,
+                    action=action_label,
+                    rc=rc,
+                    suggest_report=False,
+                )
+                return
             if kind == "auth_denied":
                 self.show_error(
                     "No se pudo completar la autenticación",
@@ -3883,7 +3902,7 @@ class TrayApplication:
 
             self.show_error(
                 f"Error al ejecutar {action_label}",
-                err.strip() or f"Código de salida {rc}",
+                err.strip() or sanitize_error_text(_out) or f"Código de salida {rc}",
                 parent=parent_win,
                 action=action_label,
                 rc=rc,

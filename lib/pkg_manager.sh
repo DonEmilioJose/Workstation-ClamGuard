@@ -619,18 +619,21 @@ _cg_pkg_start_active_trays() {
     [[ -n "$reopen_cc" ]] && tray_cmd+=(--control-center)
 
     if command -v runuser >/dev/null 2>&1; then
-      runuser -u "$user" -- env \
-        HOME="$uhome" USER="$user" LOGNAME="$user" \
-        XDG_RUNTIME_DIR="$xdg_rt" \
-        DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
-        ${sid:+XDG_SESSION_ID="$sid"} \
-        ${stype:+XDG_SESSION_TYPE="$stype"} \
-        ${xdg_de:+XDG_CURRENT_DESKTOP="$xdg_de"} \
-        ${d_sess:+DESKTOP_SESSION="$d_sess"} \
-        ${disp:+DISPLAY="$disp"} \
-        ${wdisp:+WAYLAND_DISPLAY="$wdisp"} \
-        ${xauth:+XAUTHORITY="$xauth"} \
-        "${tray_cmd[@]}" >/dev/null 2>&1 || true
+      (
+        declare -F cg_close_extra_fds >/dev/null 2>&1 && cg_close_extra_fds
+        runuser -u "$user" -- env \
+          HOME="$uhome" USER="$user" LOGNAME="$user" \
+          XDG_RUNTIME_DIR="$xdg_rt" \
+          DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
+          ${sid:+XDG_SESSION_ID="$sid"} \
+          ${stype:+XDG_SESSION_TYPE="$stype"} \
+          ${xdg_de:+XDG_CURRENT_DESKTOP="$xdg_de"} \
+          ${d_sess:+DESKTOP_SESSION="$d_sess"} \
+          ${disp:+DISPLAY="$disp"} \
+          ${wdisp:+WAYLAND_DISPLAY="$wdisp"} \
+          ${xauth:+XAUTHORITY="$xauth"} \
+          "${tray_cmd[@]}" >/dev/null 2>&1 || true
+      )
 
       # Asociar el demonio de bandeja al cgroup session-<sid>.scope para que polkitd
       # reconozca al agente gráfico nativo de la sesión (Cinnamon/MATE/XFCE/GNOME).

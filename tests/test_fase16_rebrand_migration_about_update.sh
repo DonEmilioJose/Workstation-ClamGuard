@@ -206,12 +206,12 @@ printf '\n=== [3/4] clamguard about [--json] y GUI --self-check ===\n'
 
 ABOUT_JSON="$("${REPO_ROOT}/bin/clamguard" about --json)"
 assert_contains "$ABOUT_JSON" '"name": "Workstation-ClamGuard"' "about --json reporta nombre Workstation-ClamGuard"
-assert_contains "$ABOUT_JSON" '"version": "1.0.1"' "about --json reporta versión 1.0.1"
+assert_contains "$ABOUT_JSON" '"version": "1.0.2"' "about --json reporta versión 1.0.2"
 assert_contains "$ABOUT_JSON" '"license": "GPL-2.0-or-later"' "about --json reporta licencia GPL-2.0-or-later"
 assert_contains "$ABOUT_JSON" 'Cisco Systems, Inc.' "about --json incluye aviso de marca Cisco Systems, Inc."
 
 ABOUT_TXT="$("${REPO_ROOT}/bin/clamguard" about)"
-assert_contains "$ABOUT_TXT" "Workstation-ClamGuard v1.0.1" "about en texto muestra cabecera v1.0.1"
+assert_contains "$ABOUT_TXT" "Workstation-ClamGuard v1.0.2" "about en texto muestra cabecera v1.0.2"
 
 if command -v python3 >/dev/null 2>&1; then
   TRAY_SELF="$("${REPO_ROOT}/desktop/clamguard-tray" --self-check 2>/dev/null || true)"
